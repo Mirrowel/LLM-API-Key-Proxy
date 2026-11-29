@@ -1,0 +1,143 @@
+# ============================================================================
+# INLINE REVIEW COMMENT BRIDGE
+# ============================================================================
+# Purpose: finish the routing that review-comment-trigger.yml cannot do on a
+#          FORK PR. GitHub gives pull_request_review_comment runs a
+#          read-only token and no secrets when the PR comes from a fork, so
+#          the signal workflow cannot dispatch. A workflow_run event always
+#          starts on the DEFAULT BRANCH with the repository's own token and
+#          secrets, which is exactly the lever this bridge pulls: it reads
+#          the one-value fallback artifact (when the fast path failed) and
+#          dispatches Bot Reply on the default branch.
+#
+# WHY IT IS SAFE: the artifact is PR-influenced (it comes from a workflow
+#   that ran the merge-commit file), so nothing in it is trusted. The only
+#   payload is a numeric comment id; the bridge re-fetches that comment from
+#   the API and re-derives every fact it acts on (PR number from
+#   pull_request_url, author, body, association). A forged id can therefore
+#   only name a genuine review comment, and Bot Reply re-validates the
+#   comment, its thread and the mention once more. The bridge holds no
+#   checkout and no repository code: it is a router.
+# ============================================================================
+
+name: Inline Review Comment Bridge
+
+on:
+  workflow_run:
+    workflows: ["Inline Review Comment Router"]
+    types: [completed]
+
+permissions:
+  contents: read
+  actions: write   # list/download the fallback artifact + dispatch bot-reply
+
+jobs:
+  bridge:
+    if: |
+      github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.event == 'pull_request_review_comment' &&
+      vars.AGENT_PAUSED != 'true' &&
+      !fromJSON(vars.AGENT_PAUSED_PARTS_JSON || '{}')['bot-reply']
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Read the fallback signal
+        id: signal
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+        run: |
+          set -uo pipefail
+          # No artifact = the signal workflow's fast path already dispatched.
+          # One API call, then done (the common case for same-repo PRs).
+          arts=$(gh api "/repos/${GITHUB_REPOSITORY}/actions/runs/${RUN_ID}/artifacts" \
+                   --jq '[.artifacts[]? | select(.name == "review-comment-signal")] | length' 2>/dev/null) || arts=0
+          if [ "${arts:-0}" = "0" ]; then
+            echo "::notice::No fallback signal for run ${RUN_ID} (direct dispatch already happened); nothing to bridge."
+            echo "fallback=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          rm -rf "$RUNNER_TEMP/signal"
+          if ! gh run download "$RUN_ID" --repo "$GITHUB_REPOSITORY" -n review-comment-signal -D "$RUNNER_TEMP/signal" >/dev/null 2>&1; then
+            echo "::warning::Fallback artifact listed but not downloadable; nothing to bridge."
+            echo "fallback=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          id=$(tr -d '[:space:]' < "$RUNNER_TEMP/signal/review-comment-id.txt" 2>/dev/null || true)
+          case "$id" in
+            ''|*[!0-9]*) echo "::warning::Fallback signal carried no usable comment id; nothing to bridge."; echo "fallback=false" >> "$GITHUB_OUTPUT"; exit 0 ;;
+          esac
+          echo "comment_id=$id" >> "$GITHUB_OUTPUT"
+          echo "fallback=true" >> "$GITHUB_OUTPUT"
+
+      - name: Validate the comment and dispatch Bot Reply
+        if: steps.signal.outputs.fallback == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          COMMENT_ID: ${{ steps.signal.outputs.comment_id }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          BOT_IDENTITIES_INPUT: ${{ vars.BOT_IDENTITIES || '' }}
+          OPEN_TRIGGERING: ${{ vars.OPEN_TRIGGERING || 'true' }}
+          TRUSTED_USERS: ${{ vars.TRUSTED_AGENT_USERS || '' }}
+        run: |
+          set -uo pipefail
+
+          comment_json=$(gh api "/repos/${GITHUB_REPOSITORY}/pulls/comments/${COMMENT_ID}" 2>/dev/null) || {
+            echo "::warning::Comment ${COMMENT_ID} is not readable; nothing to bridge."
+            exit 0
+          }
+          author=$(printf '%s' "$comment_json" | jq -r '.user.login // empty')
+          assoc=$(printf '%s' "$comment_json" | jq -r '.author_association // "NONE"')
+          body=$(printf '%s' "$comment_json" | jq -r '.body // empty')
+          pr=$(printf '%s' "$comment_json" | jq -r '.pull_request_url // empty' | sed -n 's:.*/pulls/\([0-9][0-9]*\)$:\1:p')
+          if [ -z "$author" ] || [ -z "$body" ] || [ -z "$pr" ]; then
+            echo "::warning::Comment ${COMMENT_ID} carries no readable author, body or PR; nothing to bridge."
+            exit 0
+          fi
+
+          author_lc=$(printf '%s' "$author" | tr 'A-Z' 'a-z')
+          if printf '%s' "$author_lc" | grep -q '\[bot\]$'; then
+            echo "::notice::Comment ${COMMENT_ID} authored by a bot identity; not routed."
+            exit 0
+          fi
+          ids="${BOT_IDENTITIES_INPUT:-mirrobot-agent, mirrobot-agent[bot]}"
+          if printf '%s' "$ids" | tr ',;' '\n\n' | tr 'A-Z' 'a-z' \
+             | sed 's/^[[:space:]]*//;s/[[:space:]]*$//' | awk 'NF' | grep -qxF "$author_lc"; then
+            echo "::notice::Comment ${COMMENT_ID} authored by our own identity; not routed."
+            exit 0
+          fi
+
+          body_lc=$(printf '%s' "$body" | tr 'A-Z' 'a-z')
+          hit=0
+          while read -r n; do
+            n=$(printf '%s' "$n" | tr 'A-Z' 'a-z' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')
+            [ -n "$n" ] || continue
+            for tok in "@$n" "@${n%\[bot\]}"; do
+              case "$body_lc" in *"$tok"*) hit=1; break 2 ;; esac
+            done
+          done <<< "$(printf '%s' "$ids" | tr ',;' '\n\n')"
+          if [ "$hit" = "0" ]; then
+            echo "::notice::No identity mention in comment ${COMMENT_ID}; not routed."
+            exit 0
+          fi
+
+          if [ "${OPEN_TRIGGERING}" != "true" ]; then
+            authorized=no
+            case "$assoc" in
+              OWNER|MEMBER|COLLABORATOR) authorized=yes ;;
+            esac
+            if [ "$authorized" = "no" ] && [ -n "${TRUSTED_USERS}" ]; then
+              if printf '%s' "$TRUSTED_USERS" | tr ',;' '\n\n' | tr 'A-Z' 'a-z' \
+                 | sed 's/^[[:space:]]*//;s/[[:space:]]*$//' | awk 'NF' | grep -qxF "$author_lc"; then
+                authorized=yes
+              fi
+            fi
+            if [ "$authorized" = "no" ]; then
+              echo "::notice::OPEN_TRIGGERING is off and @${author} (${assoc}) is not a collaborator or trusted user; not routed."
+              exit 0
+            fi
+          fi
+
+          echo "::notice::Bridging review comment #${COMMENT_ID} (by @${author}) on PR #${pr} to Bot Reply."
+          gh workflow run bot-reply.yml --repo "$GITHUB_REPOSITORY" --ref "$DEFAULT_BRANCH" \
+            -f commentId="$COMMENT_ID" -f threadNumber="$pr" -f threadType=review-comment

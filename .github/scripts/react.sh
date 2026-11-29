@@ -1,24 +1,27 @@
 #!/usr/bin/env bash
 # react.sh — workflow-owned reaction lifecycle for agent sessions.
 #
-# Three regimes:
-#   COMMENT target: 3-stage — eyes (start) → rocket (success) / confused (failure)
-#   ISSUE/PR target: eyes only — start posts eyes; success/failure are NO-OPS
-#     (a rocket on a PR/issue body could read as endorsing its content; there
-#     is no failure emoji that doesn't read as disliking the user's post).
+# Three regimes, one lifecycle everywhere: eyes (start) -> rocket (success)
+# / confused (failure) on the post that triggered the run.
+#   COMMENT target: REST comment id (issues/comments/N/reactions).
+#   REVIEW-COMMENT target: REST id of an inline review comment
+#     (pulls/comments/N/reactions) - an inline-thread summon.
+#   ISSUE/PR target: REST issue id (issues/N/reactions) - a body trigger
+#     (issue opened, PR activity); the terminal emote marks the agent's own
+#     run on that post, not a judgement of the post.
 #   DISCUSSION target: GraphQL regime (discussions have no REST reactions
 #     endpoint). Target id is the GraphQL NODE id of a discussion or
-#     discussion comment. Same 3-stage lifecycle as comments: comments are
-#     conversation; reacting to the thread root only happens on body-triggers
+#     discussion comment. The root is the target only for body-triggers
 #     (discussion-new), where the root IS the summoning post.
 #
-# The agent's own discretionary reactions are separate (see prompts/parts/
-# reactions.md) — this script is mechanical, called by the workflows only.
+# The agent's own discretionary reactions are separate (see prompts/skills/
+# reactions/body.md) — this script is mechanical, called by the workflows only.
 #
 # Contract:
-#   react.sh <start|success|failure> <comment|issue|discussion> <id>
-#     comment: REST comment id; issue: REST issue id;
-#     discussion: GraphQL node id (probe-verified live 2026-09-09: the
+#   react.sh <start|success|failure> <comment|review-comment|issue|discussion> <id>
+#     comment: REST comment id; review-comment: REST review comment id;
+#       issue: REST issue/PR number;
+#       discussion: GraphQL node id (probe-verified live 2026-09-09: the
 #       account PAT executes addReaction/removeReaction on both discussion
 #       and discussion-comment nodes).
 #   env: GH_TOKEN (session token - App installation or account PAT; the
@@ -35,8 +38,8 @@
 #         but never fails the run.
 set -uo pipefail
 
-action="${1:?usage: react.sh <start|success|failure> <comment|issue|discussion> <id>}"
-kind="${2:?target type: comment|issue|discussion}"
+action="${1:?usage: react.sh <start|success|failure> <comment|review-comment|issue|discussion> <id>}"
+kind="${2:?target type: comment|review-comment|issue|discussion}"
 target_id="${3:?target id}"
 : "${GH_TOKEN:?}" "${GITHUB_REPOSITORY:?}"
 : "${TARGET_REPO:=$GITHUB_REPOSITORY}"
@@ -67,11 +70,11 @@ if [ -z "$BOT_LOGIN" ]; then
 fi
 BOT_LOGIN="${BOT_LOGIN:-mirrobot-agent[bot]}"
 
-if [ "$kind" = "comment" ]; then
-  base="/repos/${TARGET_REPO}/issues/comments/${target_id}/reactions"
-else
-  base="/repos/${TARGET_REPO}/issues/${target_id}/reactions"
-fi
+case "$kind" in
+  comment)        base="/repos/${TARGET_REPO}/issues/comments/${target_id}/reactions" ;;
+  review-comment) base="/repos/${TARGET_REPO}/pulls/comments/${target_id}/reactions" ;;
+  *)              base="/repos/${TARGET_REPO}/issues/${target_id}/reactions" ;;
+esac
 
 add() { # content
   gh api --method POST -H "Accept: application/vnd.github+json" "$base" -f content="$1" >/dev/null 2>&1 || true
@@ -114,16 +117,14 @@ case "$action" in
     ;;
   success)
     case "$kind" in
-      comment)    remove_own eyes; add rocket ;;
       discussion) gq_remove EYES; gq_add ROCKET ;;
-      *)          echo "::notice::issue/PR target: keeping eyes (no terminal reaction by design)." ;;
+      *)          remove_own eyes; add rocket ;;
     esac
     ;;
   failure)
     case "$kind" in
-      comment)    remove_own eyes; add confused ;;
       discussion) gq_remove EYES; gq_add CONFUSED ;;
-      *)          echo "::notice::issue/PR target: keeping eyes (no terminal reaction by design)." ;;
+      *)          remove_own eyes; add confused ;;
     esac
     ;;
   *)

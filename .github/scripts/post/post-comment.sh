@@ -42,4 +42,8 @@ if [ "$DRY" = 1 ]; then
   exit 0
 fi
 
-gh issue comment "$NUM" --repo "$REPO" --body-file "$OUT"
+url=$(gh issue comment "$NUM" --repo "$REPO" --body-file "$OUT") || exit $?
+printf '%s\n' "$url"
+cid=${url##*#issuecomment-}
+[ "$cid" = "$url" ] && cid=${url##*/}
+printf 'comment_id=%s\n' "$cid"

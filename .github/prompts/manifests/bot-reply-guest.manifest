@@ -5,11 +5,10 @@ voice
 severity
 communication
 posting
-reactions
 tool-restrictions
 error-handling
-iteration
-context-intensive
-opinion-mode
-mission-guest
+working-style
 skill:discussions
+skill:opinion
+skill:reactions
+mission-guest

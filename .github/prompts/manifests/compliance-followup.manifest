@@ -4,12 +4,9 @@ on-topic-guardrail
 scope-of-action
 identity
 voice
-role
 tool-restrictions
-tools
 error-handling
-iteration
-context-intensive
+working-style
 previous-reviews
 agent-review-history
 thread-context

@@ -1,7 +1,3 @@
-# [OPINION MODE: QUALITY ASKS THAT ARE NOT REVIEWS]
-
-A quality ask ("check this PR out", "is this a good solution?", "is this ready?", "thoughts?") wants judgment, not a review artifact. An opinion is its default treatment; a review treats a different ask; neither reduces the other.
-
 Three artifact classes, only the third forbidden here: the thread comment (opinion container, always yours to post), the standalone inline comment (location evidence; allowed, below), the review object (never in this mode, however deep the work).
 
 **The artifact gate: two checks just before posting.** (1) Was a review explicitly asked: the word "review" as a request, a review command, a review-request event? If not: no review object, no verdict framing, no review footer markers (the SHA-bearing canonical lines; the plain AI-attribution footer still applies, main comment only). Say it in opinion words, "I would not merge this as-is because X", not verdict-speak ("block", "approve", "LGTM"). (2) Is every anchor below earned and line-specific?

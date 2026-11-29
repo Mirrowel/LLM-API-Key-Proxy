@@ -47,6 +47,9 @@ case "$PR" in ''|*[!0-9]*) echo "KIT ERROR: PR number must be numeric, got '$PR'
 BOT_NAMES_JSON="${BOT_NAMES_JSON:-[\"mirrobot-agent\",\"mirrobot-agent[bot]\"]}"
 KIT_DIR="/tmp/kit/$PR"
 mkdir -p "$KIT_DIR" /tmp/instructions
+# A run in progress must never be mistaken for a complete kit by a posting
+# script: the markers are written only after every artifact exists.
+rm -f "$KIT_DIR/.complete"
 
 pr_json=$(gh api "/repos/$REPO/pulls/$PR" 2>/dev/null) || {
   echo "KIT ERROR: cannot fetch PR #$PR in $REPO (not found, no access, or API failure)"
@@ -67,7 +70,11 @@ fi
 PR_BASE=$(printf '%s' "$pr_json" | jq -r '.base.ref')
 PR_AUTHOR=$(printf '%s' "$pr_json" | jq -r '.user.login')
 PR_TITLE=$(printf '%s' "$pr_json" | jq -r '.title')
-printf '%s\n' "$PR_HEAD_SHA" > "$KIT_DIR/head_sha.txt"
+# Self-review detection mirrors the workflow: lowercase login, exact identity set.
+PR_IS_SELF=false
+if printf '%s' "$BOT_NAMES_JSON" | jq -e --arg a "$(printf '%s' "$PR_AUTHOR" | tr '[:upper:]' '[:lower:]')" 'map(ascii_downcase) | index($a) != null' >/dev/null 2>&1; then
+  PR_IS_SELF=true
+fi
 
 # --- review type: latest review by THIS agent carrying the marker ----------
 # (single retry: GitHub intermittently 500s this endpoint; a failed fetch
@@ -244,10 +251,16 @@ export BOT_IDENTITY_LIST BOT_IDENTITY_PRIMARY
 RVARS='${DIFF_FILE_PATH} ${INCREMENTAL_DIFF_PATH} ${LAST_REVIEWED_SHA} ${PR_HEAD_SHA} ${PREVIOUS_BOT_REVIEWS} ${AGENT_REVIEW_HISTORY} ${PR_NUMBER} ${GITHUB_REPOSITORY} ${THREAD_NUMBER} ${PR_AUTHOR} ${REVIEW_TYPE} ${PULL_REQUEST_CONTEXT} ${BOT_IDENTITY_LIST} ${BOT_IDENTITY_PRIMARY} ${REBASE_CONTEXT} ${LABEL_PALETTE}'
 # The review instruction sets are assembled for both lanes. At home the
 # workflow has exported the repository's live labels; a guest session has
-# none, and never labels a foreign repository.
+# none, and never labels a foreign repository. ONE signal decides guest:
+# the kit's repo versus the platform repo (the same signal as the guest
+# addendum below), never the presence of a palette.
 GUEST_SESSION=0
-if [ -z "${LABEL_PALETTE:-}" ]; then GUEST_SESSION=1; fi
-export LABEL_PALETTE="${LABEL_PALETTE:-(guest session: never label this repository)}"
+if [ "$REPO" != "${GITHUB_REPOSITORY:-}" ]; then GUEST_SESSION=1; fi
+if [ "$GUEST_SESSION" = 1 ]; then
+  export LABEL_PALETTE="${LABEL_PALETTE:-(guest session: never label this repository)}"
+else
+  export LABEL_PALETTE="${LABEL_PALETTE:-(no label palette rendered for this run: state grades and apply nothing)}"
+fi
 SKILL_SKIP=""
 [ "$GUEST_SESSION" = 1 ] && SKILL_SKIP=labels
 export THREAD_NUMBER="$PR"
@@ -273,7 +286,7 @@ if [ -f /tmp/assemble-prompt.sh ]; then
   # never disagree. Appended, never edited - the shared sets stay
   # single-source (live-symmetry: the workflow used to do this; the kit
   # doing it survives agent re-runs).
-  if [ "$REPO" != "${GITHUB_REPOSITORY:-}" ]; then
+  if [ "$GUEST_SESSION" = 1 ]; then
     for rf in /tmp/instructions/review-first.md /tmp/instructions/review-followup.md; do
       [ -f "$rf" ] || continue
       printf '%s\n' "" "---" \
@@ -283,10 +296,25 @@ if [ -f /tmp/assemble-prompt.sh ]; then
         "- Verdicts submit as COMMENT reviews (or a comment); APPROVE/REQUEST_CHANGES" \
         "  are rejected by GitHub for non-collaborators - never attempt them." \
         "- Never merge, never push, never open issues/PRs outside the two write keys." \
+        "- Never apply or remove labels or edit metadata here; state the grade in the" \
+        "  review text instead." \
         '- The "Scope of Action" ladder above describes HOME standing; abroad your' \
         "  only authority anchors are the allowlist-verified summoner and your own" \
         "  verified leads (per your mission's write-key 1)." \
         "- gh defaults to this repository (GH_REPO); other repos need explicit --repo." >> "$rf"
+    done
+  fi
+  # Self-review tone exists only when the PR author is one of this agent's
+  # identities; appended, never part of the shared instruction set.
+  if [ "$PR_IS_SELF" = "true" ]; then
+    if [ ! -f /tmp/appends/self-review-tone.md ]; then
+      echo "KIT ERROR: self-review tone append missing (/tmp/appends/self-review-tone.md)"
+      exit 1
+    fi
+    for rf in /tmp/instructions/review-first.md /tmp/instructions/review-followup.md; do
+      [ -f "$rf" ] || continue
+      printf '\n' >> "$rf"
+      cat /tmp/appends/self-review-tone.md >> "$rf"
     done
   fi
 else
@@ -308,6 +336,12 @@ diff_desc() { # $1 diff file -> "N lines" or "N parts (index; original M bytes)"
     echo "$(wc -l < "$1") lines"
   fi
 }
+# The head marker is written last: a failed or interrupted run leaves no
+# complete kit for a posting script to trust. The repo stamp keeps a
+# same-numbered PR in another repository from reusing this kit.
+printf '%s\n' "$PR_HEAD_SHA" > "$KIT_DIR/head_sha.txt"
+printf '%s\n' "$REPO" > "$KIT_DIR/repo.txt"
+: > "$KIT_DIR/.complete"
 echo "KIT RESULT (PR #$PR):"
 echo "  Review type:      $REVIEW_TYPE$([ -n "${LAST_REVIEWED_SHA:-}" ] && echo " (last reviewed: ${LAST_REVIEWED_SHA:0:12})")"
 echo "  Instructions:     /tmp/instructions/$INSTR_NAME.md"
