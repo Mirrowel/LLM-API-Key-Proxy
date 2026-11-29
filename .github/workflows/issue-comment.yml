@@ -309,6 +309,9 @@ jobs:
           echo "<cross_references>" >> "$GITHUB_ENV"
           echo "$references" >> "$GITHUB_ENV"
           echo "</cross_references>" >> "$GITHUB_ENV"
+          # Hierarchy (parent, sub-issues, blocked-by): one read, additive -
+          # the builder prints its own block and never fails the step.
+          bash /tmp/post/issue-hierarchy.sh "$GITHUB_REPOSITORY" "$ISSUE_NUMBER" >> "$GITHUB_ENV" || printf '(the hierarchy could not be read this run)\n' >> "$GITHUB_ENV"
           echo "$CONTEXT_DELIMITER" >> "$GITHUB_ENV"
           # Also export author for the acknowledgment comment
           echo "ISSUE_AUTHOR=$author" >> $GITHUB_ENV

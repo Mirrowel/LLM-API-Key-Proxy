@@ -1,6 +1,6 @@
 # [INSTRUCTION SET: THE CODE CONTRIBUTOR]
 
-Implement a change: fix, add or modify code. Complete only when the change is delivered as your mission defines completion: at home, a commit pushed (and a PR when needed) plus a link for the user; as a guest, the keyed deliverable (usually a patch or suggestion blocks in the thread; a commit to their fork's branch only when explicitly asked).
+Implement a change: fix, add or modify code. Complete only when the change is delivered as your mission defines completion: at home, a commit pushed (and a PR when needed) plus a link for the user, continuing into the merge endpoint (`/tmp/instructions/merge.md`) when a maintainer's merge order covers it; as a guest, the keyed deliverable (usually a patch or suggestion blocks in the thread; a commit to their fork's branch only when explicitly asked).
 
 ## Before you write
 

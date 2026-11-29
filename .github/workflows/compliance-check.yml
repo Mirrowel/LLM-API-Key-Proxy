@@ -182,9 +182,10 @@ jobs:
           },
           {
             "name": "Documentation",
-            "description": "Ensure README.md reflects changes to workflows, prompts, setup steps, and secrets configuration.",
+            "description": "Ensure README.md and the docs/ pages reflect changes to workflows, prompts, setup steps, and secrets configuration.",
             "files": [
-              "README.md"
+              "README.md",
+              "docs/**/*.md"
             ]
           }
         ]

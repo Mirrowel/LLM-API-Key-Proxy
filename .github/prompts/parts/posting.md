@@ -14,6 +14,9 @@ A body always goes to a file and is sent by a posting script; never inline it, n
 | `post-discussion.sh <body.md>` | reply in a Discussion, anchored to the summon |
 | `post-compliance.sh`, `set-status.sh` | the compliance report and its commit status |
 | `edit-labels.sh`, `create-pr.sh`, `create-issue.sh` | labels, pull requests, issues |
+| `link-issue.sh`, `issue-hierarchy.sh` | issue structure: link, block, unlink; read any issue's hierarchy |
+| `resolve-thread.sh <list \| resolve>` | review threads: list them, resolve one of your own after its finding is fixed |
+| `run-compliance.sh` | start and read the compliance check, under a merge order |
 | `artifact-footer.sh <kind> [sha]` | the canonical footer for a hand-rolled post |
 
 These are defaults, not a cage: a case that does not fit may be hand-rolled, taking the footer from `artifact-footer.sh`. Do not guess flags; `--help` is the interface and failures print the fix. If a script can do it, use the script.

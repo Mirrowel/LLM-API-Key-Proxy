@@ -854,6 +854,15 @@ jobs:
               linked_issues=$linked_issues_content
             fi
 
+            # Hierarchy of the issues this PR closes (parent, sub-issues,
+            # blockers): one read, additive; empty when nothing is linked.
+            # From the workspace, not the staged toolkit: this step runs
+            # before staging, and the workspace is the scrubbed base (main).
+            hierarchy=""
+            if [ -n "$issue_numbers" ]; then
+              hierarchy=$(bash .github/scripts/post/issue-hierarchy.sh "$GITHUB_REPOSITORY" $issue_numbers || printf '(the hierarchy could not be read this run)\n')
+            fi
+
 
             references=$(echo "$timeline_data" | jq -r '.[] | select(.event == "cross-referenced") | .source.issue | "- Mentioned in \(.html_url | if contains("/pull/") then "PR" else "Issue" end): #\(.number) - \(.title)"')
             if [ -z "$references" ]; then references="This PR has not been mentioned in other issues or PRs."; fi
@@ -865,8 +874,8 @@ jobs:
 
             # Metadata/body prefix handed to the shared script; it prepends
             # this verbatim to THREAD_CONTEXT.
-            PREFIX_TEXT=$(printf 'Type: Pull Request\nPR Number: #%s\nTitle: %s\nAuthor: %s\nCreated At: %s\nBase Branch (target): %s\nHead Branch (source): %s\nState: %s\nAdditions: %s\nDeletions: %s\nTotal Commits: %s\nChanged Files: %s %s - per-file compact list: /tmp/kit/%s/changed-files.txt\n<pull_request_body>\n%s\n---\n%s\n</pull_request_body>\n<linked_issues>\n%s\n</linked_issues>\n<cross_references>\n%s\n</cross_references>' \
-              "$THREAD_NUMBER" "$title" "$author" "$created_at" "$base_branch" "$head_branch" "$state" "$additions" "$deletions" "$total_commits" "$changed_files_count" "$changed_files_summary" "$THREAD_NUMBER" "$title" "$body" "$linked_issues" "$references")
+            PREFIX_TEXT=$(printf 'Type: Pull Request\nPR Number: #%s\nTitle: %s\nAuthor: %s\nCreated At: %s\nBase Branch (target): %s\nHead Branch (source): %s\nState: %s\nAdditions: %s\nDeletions: %s\nTotal Commits: %s\nChanged Files: %s %s - per-file compact list: /tmp/kit/%s/changed-files.txt\n<pull_request_body>\n%s\n---\n%s\n</pull_request_body>\n<linked_issues>\n%s\n</linked_issues>\n%s\n<cross_references>\n%s\n</cross_references>' \
+              "$THREAD_NUMBER" "$title" "$author" "$created_at" "$base_branch" "$head_branch" "$state" "$additions" "$deletions" "$total_commits" "$changed_files_count" "$changed_files_summary" "$THREAD_NUMBER" "$title" "$body" "$linked_issues" "$hierarchy" "$references")
 
             # TRIGGER_REVIEW_COMMENT_ID: on an inline summon, the shared
             # script renders that review and thread first and keeps a
@@ -951,6 +960,10 @@ jobs:
             echo "<cross_references>" >> "$GITHUB_ENV"
             echo "$references" >> "$GITHUB_ENV"
             echo "</cross_references>" >> "$GITHUB_ENV"
+            # Hierarchy (parent, sub-issues, blocked-by): one read, additive -
+            # the builder prints its own block and never fails the step. From
+            # the workspace: this step runs before the toolkit is staged.
+            bash .github/scripts/post/issue-hierarchy.sh "$GITHUB_REPOSITORY" "$THREAD_NUMBER" >> "$GITHUB_ENV" || printf '(the hierarchy could not be read this run)\n' >> "$GITHUB_ENV"
             # Step 3: Write the footer
             echo "$CONTEXT_DELIMITER" >> "$GITHUB_ENV"
             # Plain issue thread: no formal reviews exist - keep the
@@ -1287,6 +1300,9 @@ jobs:
           bash /tmp/assemble-prompt.sh agentlib-contribute   | envsubst "$IVARS" > /tmp/instructions/contribute.md
           SKILLS_ENVSUBST="$IVARS" bash /tmp/assemble-prompt.sh agentlib-manage | envsubst "$IVARS" > /tmp/instructions/manage.md
           bash /tmp/assemble-prompt.sh agentlib-cross-repo   | envsubst "$IVARS" > /tmp/instructions/cross-repo.md
+          # Merge endpoint: the finish line of any strategy under a maintainer's
+          # merge order. Home only (the guest lane never merges).
+          bash /tmp/assemble-prompt.sh agentlib-merge       | envsubst "$IVARS" > /tmp/instructions/merge.md
           # Review kit for this thread's own PR. The agent re-runs the same
           # script itself when reviewing any OTHER PR. KIT RESULT is exported
           # so the base prompt can point the agent at the right file.
