@@ -12,4 +12,6 @@ Summary shape: verdict line; grade lines (unchanged, or the new level with one l
 
 Re-check the grades from your previous review and change one only if the new commits change it; at home, replace the PR's old grade label with the new one (abroad, never label; state the new grade in the review).
 
+**Close your own threads.** When a previous finding of yours is fixed, resolve that review thread: `/tmp/post/resolve-thread.sh list <pr>` names the threads and their authors, `/tmp/post/resolve-thread.sh resolve PRRT_...` resolves yours. Only your own threads; a human's stays open for them, and an unresolved one that still applies stays open too.
+
 **Closing rule:** the review is the whole deliverable: no ack before, no comment after.

@@ -241,6 +241,17 @@ if [ -n "$(printf '%s' "$pr_json" | jq -r '.body // empty')" ]; then
 
 $(printf '%s' "$pr_json" | jq -r '.body')"
 fi
+# Hierarchy of the issues this PR closes (parent, sub-issues, blockers):
+# additive; skipped silently when the toolkit is not staged.
+closing_refs=$(gh pr view "$PR" --repo "$REPO" --json closingIssuesReferences --jq '.closingIssuesReferences[].number' 2>/dev/null || true)
+if [ -n "$closing_refs" ]; then
+  hblock=$(bash "${POST_DIR:-/tmp/post}/issue-hierarchy.sh" "$REPO" $closing_refs 2>/dev/null || true)
+  if [ -n "$hblock" ]; then
+    PULL_REQUEST_CONTEXT="$PULL_REQUEST_CONTEXT
+
+$hblock"
+  fi
+fi
 # Identity display vars (same derivation as bot-config; BOT_NAMES_JSON is
 # in env from the workflow, lowercased there, so recover a display-case
 # primary from the raw variable when present, else fall back to the set).

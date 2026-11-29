@@ -1,0 +1,2 @@
+name: mirrobot-hierarchy
+description: Use when work needs GitHub issue structure: reading the issue_hierarchy block, splitting a thread into tracked sub-issues, linking or unlinking issues, or judging whether a request is already a piece of someone's work or waits on another issue

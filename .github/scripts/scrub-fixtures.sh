@@ -587,6 +587,210 @@ SECTIONS_ALL=""
 SECTION_ACTIVE=1
 _SECTION_T0=0
 SECTION_NAME=""
+merge_endpoint_section() {
+  # run-compliance.sh is the one sanctioned dispatch path. Probed against a
+  # stub gh: the newest status wins, the dispatch is pinned to the default
+  # branch, a dry run touches nothing, and a wait is bounded.
+  local P="$SCRIPT_DIR/post" T="$WORK/merge-endpoint" out rc
+  mkdir -p "$T/stubbin"
+  cd "$T" || return 1
+  cat > "$T/stubbin/gh" <<'MERGEGH'
+#!/usr/bin/env bash
+# Answers with values gh's --jq has already applied; the statuses call
+# applies the real filter, because that parsing is part of the contract.
+printf '%s\n' "$*" >> "$MERGE_LOG"
+args="$*"; jqf=""
+while [ $# -gt 0 ]; do case "$1" in --jq) jqf=$2; shift 2 ;; *) shift ;; esac; done
+case "$args" in
+  *"pulls/7"*) printf 'abc1234def5678abc1234def5678abc1234def56\n' ;;
+  *"commits/"*"/statuses"*) jq -c "$jqf" "${MERGE_STATUSES:-/dev/null}" ;;
+  *"repo view"*|*"api repos/o/r "*) printf 'main\n' ;;
+  *"run list"*) printf 'https://example.test/run/1\n' ;;
+esac
+MERGEGH
+  chmod +x "$T/stubbin/gh"
+  printf '[]\n' > "$T/none.json"
+  printf '[{"id":1,"context":"compliance-check","state":"success","description":"All compliance checks passed"},{"id":9,"context":"other","state":"error"},{"id":2,"context":"compliance-check","state":"pending","description":"run /mirrobot-check when ready to merge"}]\n' > "$T/mixed.json"
+  printf '[{"id":5,"context":"compliance-check","state":"success","description":"All compliance checks passed","target_url":"https://example.test/report"}]\n' > "$T/success.json"
+  run() { MERGE_LOG="$T/gh.log" MERGE_STATUSES="$1" PATH="$T/stubbin:$PATH" bash "$P/run-compliance.sh" "${@:2}" 2>"$T/err"; }
+
+  out=$(run "$T/mixed.json" status 7 --repo o/r); rc=$?
+  check "merge: status reports the newest compliance status on the head" "compliance: pending head: abc1234def5678abc1234def5678abc1234def56" \
+    "$(printf '%s\n' "$out" | sed -n 1p)"
+  check "merge: status prints the description the agent must read" yes \
+    "$(printf '%s\n' "$out" | grep -q '^description: run /mirrobot-check when ready to merge$' && echo yes || echo no)"
+  out=$(run "$T/none.json" status 7 --repo o/r); rc=$?
+  check "merge: no status yet reads as none, not as an error" "compliance: none head: abc1234def5678abc1234def5678abc1234def56" \
+    "$(printf '%s\n' "$out" | sed -n 1p)"
+  : > "$T/gh.log"
+  out=$(run "$T/none.json" start 7 --repo o/r --dry-run); rc=$?
+  check "merge: a dry run names the dispatch and calls nothing" yes \
+    "$([ "$rc" = 0 ] && printf '%s\n' "$out" | grep -q -- '--ref <default branch> -f pr_number=7$' && [ ! -s "$T/gh.log" ] && echo yes || echo no)"
+  : > "$T/gh.log"
+  out=$(run "$T/none.json" start 7 --repo o/r); rc=$?
+  check "merge: start dispatches the compliance workflow from the default branch" yes \
+    "$([ "$rc" = 0 ] && grep -q 'workflow run compliance-check.yml --repo o/r --ref main -f pr_number=7' "$T/gh.log" && echo yes || echo no)"
+  check "merge: start reports the run" yes \
+    "$(printf '%s\n' "$out" | grep -q '^compliance run started from main: https://example.test/run/1$' && echo yes || echo no)"
+  out=$(run "$T/success.json" wait 7 --repo o/r); rc=$?
+  check "merge: a wait on a finished status returns at once, with one result block" yes \
+    "$([ "$rc" = 0 ] && printf '%s\n' "$out" | grep -q '^compliance: success ' && printf '%s\n' "$out" | grep -q '^report: https://example.test/report$' && printf '%s\n' "$out" | grep -q '^waited: 0s (1 poll)$' && [ "$(printf '%s\n' "$out" | grep -c '^compliance: ')" = 1 ] && echo yes || echo no)"
+  out=$(run "$T/mixed.json" wait 7 --repo o/r --max-seconds 1); rc=$?
+  check "merge: a pending status never outlives the bound" yes \
+    "$([ "$rc" = 0 ] && printf '%s\n' "$out" | grep -q '^compliance: pending ' && printf '%s\n' "$out" | grep -q '^waited: 0s (1 poll)$' && echo yes || echo no)"
+  run "$T/mixed.json" wait 7 --repo o/r --max-seconds 500 >/dev/null; rc=$?
+  check "merge: a wait longer than one tool call is refused" "1" "$rc"
+  run "$T/mixed.json" start seven --repo o/r >/dev/null; rc=$?
+  check "merge: a non-numeric pull request is refused" "1" "$rc"
+}
+
+hierarchy_section() {
+  # The hierarchy reader and linker are probed against a stub gh: the parser's
+  # rendering, the additive failure note, and one correct mutation per verb.
+  local P="$SCRIPT_DIR/post" T="$WORK/hierarchy" out rc
+  mkdir -p "$T/stubbin"
+  cd "$T" || return 1
+  cat > "$T/stubbin/gh" <<'HIERGH'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >> "$HIER_LOG"
+[ -n "${HIER_FAIL:-}" ] && exit 1
+case "$*" in
+  *"mutation"*) printf '{"data":{}}\n' ;;
+  *"i5:"*) printf '%s\n' "$HIER_RESP_I5" ;;
+  *"a: issue"*) printf '{"data":{"repository":{"a":{"id":"ID_A"},"b":{"id":"ID_B"}}}}\n' ;;
+  *) printf '{"data":{"repository":{}}}\n' ;;
+esac
+HIERGH
+  chmod +x "$T/stubbin/gh"
+  export HIER_RESP_I5='{"data":{"repository":{"i5":{"number":5,"title":"Umbrella  work","state":"OPEN","parent":{"number":2,"title":"Big","state":"CLOSED"},"subIssuesSummary":{"total":2,"completed":1},"subIssues":{"totalCount":3,"nodes":[{"number":6,"title":"Piece A","state":"CLOSED"},{"number":7,"title":"Piece B","state":"OPEN"}]},"blockedBy":{"totalCount":1,"nodes":[{"number":9,"title":"Blocker","state":"OPEN"}]},"blocking":{"totalCount":0,"nodes":[]}},"i99":null}}}'
+  run() { HIER_LOG="$T/gh.log" PATH="$T/stubbin:$PATH" bash "$@" 2>"$T/err"; }
+
+  out=$(run "$P/issue-hierarchy.sh" o/r 5 99 --max-children 2)
+  check "hierarchy: the issue reads with its parent" yes \
+    "$(printf '%s\n' "$out" | grep -qx '  parent: #2 "Big" (closed)' && echo yes || echo no)"
+  check "hierarchy: sub-issues carry progress and the overflow count" yes \
+    "$(printf '%s\n' "$out" | grep -qx '  sub-issues (1/2 done): #6 "Piece A" (closed), #7 "Piece B" (open) (+1 more)' && echo yes || echo no)"
+  check "hierarchy: blockers render on their own line" yes \
+    "$(printf '%s\n' "$out" | grep -qx '  blocked by: #9 "Blocker" (open)' && echo yes || echo no)"
+  check "hierarchy: no blocking line when nothing is blocked by it" "0" \
+    "$(printf '%s\n' "$out" | grep -c '^  blocks:' || true)"
+  check "hierarchy: a title's runs of spaces collapse" yes \
+    "$(printf '%s\n' "$out" | grep -q '^#5 "Umbrella work" (open)$' && echo yes || echo no)"
+  check "hierarchy: an unknown number is named, not silently dropped" yes \
+    "$(printf '%s\n' "$out" | grep -qx '#99 not found or not visible' && echo yes || echo no)"
+  out=$(HIER_FAIL=1 run "$P/issue-hierarchy.sh" o/r 5)
+  check "hierarchy: a failed read still prints a well-formed block" yes \
+    "$(printf '%s\n' "$out" | grep -q '^(the hierarchy could not be read this run)$' && printf '%s\n' "$out" | grep -qx '</issue_hierarchy>' && echo yes || echo no)"
+  run "$P/issue-hierarchy.sh" not-a-repo 5 >/dev/null; rc=$?
+  check "hierarchy: a malformed repository is refused" "1" "$rc"
+  run "$P/issue-hierarchy.sh" o/r five >/dev/null; rc=$?
+  check "hierarchy: a non-numeric issue is refused" "1" "$rc"
+
+  : > "$T/gh.log"
+  out=$(run "$P/link-issue.sh" add-subissue 12 13 --repo o/r)
+  check "hierarchy: add-subissue links the child under the parent" "linked: #13 is now a sub-issue of #12" "$(printf '%s\n' "$out")"
+  check "hierarchy: add-subissue calls addSubIssue with both node ids" yes \
+    "$(grep -q 'addSubIssue(input: {issueId: \$a, subIssueId: \$b, replaceParent: \$r})' "$T/gh.log" && grep -q -- '-F a=ID_A -F b=ID_B -F r=false' "$T/gh.log" && echo yes || echo no)"
+  : > "$T/gh.log"
+  run "$P/link-issue.sh" add-subissue 12 13 --repo o/r --replace-parent >/dev/null
+  check "hierarchy: --replace-parent flips replaceParent" yes \
+    "$(grep -q -- '-F r=true' "$T/gh.log" && echo yes || echo no)"
+  for pair in "block:#12 cannot proceed until #13" "unblock:no longer blocks" "remove-subissue:no longer a sub-issue"; do
+    v=${pair%%:*}; want=${pair#*:}
+    : > "$T/gh.log"
+    out=$(run "$P/link-issue.sh" "$v" 12 13 --repo o/r)
+    check "hierarchy: $v reports the relation change" yes \
+      "$(printf '%s\n' "$out" | grep -qF "$want" && echo yes || echo no)"
+  done
+  : > "$T/gh.log"
+  out=$(run "$P/link-issue.sh" block 12 13 --repo o/r)
+  check "hierarchy: block calls addBlockedBy with the ordered pair" yes \
+    "$(grep -q 'addBlockedBy(input: {issueId: \$a, blockingIssueId: \$b})' "$T/gh.log" && echo yes || echo no)"
+  : > "$T/gh.log"
+  run "$P/link-issue.sh" add-subissue 12 12 --repo o/r >/dev/null; rc=$?
+  check "hierarchy: an issue cannot link to itself" "1" "$rc"
+  run "$P/link-issue.sh" block 12 13 --repo o/r --replace-parent >/dev/null; rc=$?
+  check "hierarchy: --replace-parent applies to add-subissue only" "1" "$rc"
+  : > "$T/gh.log"
+  out=$(run "$P/link-issue.sh" add-subissue 12 13 --repo o/r --dry-run)
+  check "hierarchy: a dry run names the mutation and calls nothing" yes \
+    "$(printf '%s\n' "$out" | grep -q 'addSubIssue(input: { issueId: <#12>, subIssueId: <#13>, replaceParent: false })' && [ ! -s "$T/gh.log" ] && echo yes || echo no)"
+  out=$(run "$P/link-issue.sh" show 5 --repo o/r)
+  check "hierarchy: show reads the block through the one reader" yes \
+    "$(printf '%s\n' "$out" | grep -q '^#5 "Umbrella work" (open)$' && echo yes || echo no)"
+
+  # Wiring: every lane that builds a thread context, and the kit, call the
+  # reader; the write tool lives in the toolkit only.
+  check "hierarchy: issue analysis reads the issue's hierarchy" yes \
+    "$(grep -q 'bash /tmp/post/issue-hierarchy.sh "\$GITHUB_REPOSITORY" "\$ISSUE_NUMBER"' "$SCRIPT_DIR/../workflows/issue-comment.yml" && echo yes || echo no)"
+  check "hierarchy: bot-reply reads it for an issue and for a PR's closed issues" "2" \
+    "$(grep -c 'post/issue-hierarchy.sh' "$SCRIPT_DIR/../workflows/bot-reply.yml" || true)"
+  check "hierarchy: the guest lane reads a PR's closed issues' hierarchy" yes \
+    "$(grep -q 'post/issue-hierarchy.sh "\$TARGET_REPO" \$closing' "$SCRIPT_DIR/../workflows/bot-reply-guest.yml" && echo yes || echo no)"
+  check "hierarchy: the review kit carries it into the instruction sets" yes \
+    "$(grep -q 'issue-hierarchy.sh" "\$REPO" \$closing_refs' "$SCRIPT_DIR/generate-review-kit.sh" && echo yes || echo no)"
+  check "hierarchy: both tools live in the posting toolkit" yes \
+    "$([ -f "$P/issue-hierarchy.sh" ] && [ -f "$P/link-issue.sh" ] && echo yes || echo no)"
+  # The home context step runs before the toolkit is staged, so nothing may
+  # reach for /tmp/post before the staging line (live-caught: the block fell
+  # back on every PR mention because the script was not there yet).
+  check "hierarchy: home bot-reply touches /tmp/post only after staging it" yes \
+    "$(stage=$(grep -n 'cp -r .github/scripts/post /tmp/post' "$SCRIPT_DIR/../workflows/bot-reply.yml" | head -1 | cut -d: -f1); first=$(grep -n '/tmp/post' "$SCRIPT_DIR/../workflows/bot-reply.yml" | head -1 | cut -d: -f1); [ -n "$stage" ] && [ -n "$first" ] && [ "$first" -ge "$stage" ] && echo yes || echo no)"
+}
+
+review_resolve_section() {
+  # Resolving review threads is identity-guarded: the stub answers a bot
+  # thread, a human thread and a resolved one; only the bot's unresolved
+  # thread may be resolved.
+  local P="$SCRIPT_DIR/post" T="$WORK/review-resolve" out rc
+  mkdir -p "$T/stubbin"
+  cd "$T" || return 1
+  cat > "$T/stubbin/gh" <<'RESOLVEGH'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >> "$RESOLVE_LOG"
+case "$*" in
+  *"reviewThreads"*) printf '%s\n' "$LIST_RESP" ;;
+  *"resolveReviewThread"*) printf '{"data":{}}\n' ;;
+  *"node(id:"*"PRRT_HUMAN"*) printf '{"data":{"node":{"isResolved":false,"comments":{"nodes":[{"author":{"login":"octocat"}}]}}}}\n' ;;
+  *"node(id:"*"PRRT_DONE"*) printf '{"data":{"node":{"isResolved":true,"comments":{"nodes":[{"author":{"login":"mirrobot-agent"}}]}}}}\n' ;;
+  *"node(id:"*"PRRT_BOT"*) printf '{"data":{"node":{"isResolved":false,"comments":{"nodes":[{"author":{"login":"Mirrobot-Agent"}}]}}}}\n' ;;
+  *) printf '{"data":{"node":null}}\n' ;;
+esac
+RESOLVEGH
+  chmod +x "$T/stubbin/gh"
+  export LIST_RESP='{"data":{"repository":{"pullRequest":{"reviewThreads":{"nodes":[{"id":"PRRT_BOT","isResolved":false,"isOutdated":false,"path":"src/app.py","line":12,"comments":{"nodes":[{"author":{"login":"mirrobot-agent"}}]}},{"id":"PRRT_HUMAN","isResolved":false,"isOutdated":true,"path":"README.md","line":3,"comments":{"nodes":[{"author":{"login":"octocat"}}]}}]}}}}}'
+  run() { RESOLVE_LOG="$T/gh.log" BOT_NAMES_JSON="${RESOLVE_BOTS:-[\"mirrobot-agent\",\"mirrobot-agent[bot]\"]}" PATH="$T/stubbin:$PATH" bash "$@" 2>"$T/err"; }
+
+  out=$(run "$P/resolve-thread.sh" list 7 --repo o/r)
+  check "threads: list names the bot's thread with its anchor" yes \
+    "$(printf '%s\n' "$out" | grep -qx 'THREAD PRRT_BOT resolved=no outdated=no author=mirrobot-agent at=src/app.py:12' && echo yes || echo no)"
+  check "threads: list flags a human's outdated thread" yes \
+    "$(printf '%s\n' "$out" | grep -qx 'THREAD PRRT_HUMAN resolved=no outdated=yes author=octocat at=README.md:3' && echo yes || echo no)"
+  : > "$T/gh.log"
+  out=$(run "$P/resolve-thread.sh" resolve PRRT_BOT --repo o/r)
+  check "threads: the bot's own unresolved thread resolves" "resolved: PRRT_BOT" "$(printf '%s\n' "$out")"
+  check "threads: the mutation is resolveReviewThread on that node" yes \
+    "$(grep -q 'resolveReviewThread(input: {threadId: \$t})' "$T/gh.log" && grep -q -- '-F t=PRRT_BOT' "$T/gh.log" && echo yes || echo no)"
+  run "$P/resolve-thread.sh" resolve PRRT_HUMAN --repo o/r >/dev/null; rc=$?
+  check "threads: a human's thread is refused" "1" "$rc"
+  check "threads: the refusal says whose thread it is" yes \
+    "$(grep -q "started by octocat, not by this agent" "$T/err" && echo yes || echo no)"
+  : > "$T/gh.log"
+  out=$(run "$P/resolve-thread.sh" resolve PRRT_DONE --repo o/r)
+  check "threads: an already resolved thread is left alone" "already resolved: PRRT_DONE" "$(printf '%s\n' "$out")"
+  check "threads: an already resolved thread costs no mutation" "0" "$(grep -c 'resolveReviewThread' "$T/gh.log" || true)"
+  RESOLVE_BOTS='[]' run "$P/resolve-thread.sh" resolve PRRT_BOT --repo o/r >/dev/null; rc=$?
+  check "threads: without an identity set nothing resolves" "1" "$rc"
+  run "$P/resolve-thread.sh" resolve not-a-thread --repo o/r >/dev/null; rc=$?
+  check "threads: a non-thread id is refused" "1" "$rc"
+  : > "$T/gh.log"
+  out=$(run "$P/resolve-thread.sh" resolve PRRT_BOT --repo o/r --dry-run)
+  check "threads: a dry run verifies the guard and performs no mutation" yes \
+    "$(printf '%s\n' "$out" | grep -qx 'mutation resolveReviewThread(threadId: PRRT_BOT)' && ! grep -q 'resolveReviewThread(input' "$T/gh.log" && echo yes || echo no)"
+  run "$P/resolve-thread.sh" list seven --repo o/r >/dev/null; rc=$?
+  check "threads: a non-numeric pull request is refused" "1" "$rc"
+}
+
 section_begin() { # name
   local n="$1"
   SECTIONS_ALL="$SECTIONS_ALL$n"$'\n'
@@ -4279,6 +4483,57 @@ else
 section_begin "$SECTION_NAME"
 if [ "$SECTION_ACTIVE" = 1 ]; then
 review_thread_section
+fi
+section_end
+fi
+
+# ---- merge endpoint: run-compliance.sh against a stub gh --------------------
+SECTION_NAME='merge endpoint (compliance dispatch, bounded wait)'
+if [ "$PARALLEL" = 1 ]; then
+  ( _P0=$PASS; _F0=$FAIL; section_begin "$SECTION_NAME"; if [ "$SECTION_ACTIVE" = 1 ]; then
+merge_endpoint_section
+  fi
+  echo "$((PASS - _P0)) $((FAIL - _F0))" > "$WORK/.pl-$SECTIONS_N.cnt"
+  ) >> "$WORK/.pl-$SECTIONS_N.log" 2>&1 &
+  SECTIONS_N=$((SECTIONS_N + 1))
+else
+section_begin "$SECTION_NAME"
+if [ "$SECTION_ACTIVE" = 1 ]; then
+merge_endpoint_section
+fi
+section_end
+fi
+
+# ---- issue hierarchy: reader, linker, lane wiring --------------------------
+SECTION_NAME='issue hierarchy (read, link, wiring)'
+if [ "$PARALLEL" = 1 ]; then
+  ( _P0=$PASS; _F0=$FAIL; section_begin "$SECTION_NAME"; if [ "$SECTION_ACTIVE" = 1 ]; then
+hierarchy_section
+  fi
+  echo "$((PASS - _P0)) $((FAIL - _F0))" > "$WORK/.pl-$SECTIONS_N.cnt"
+  ) >> "$WORK/.pl-$SECTIONS_N.log" 2>&1 &
+  SECTIONS_N=$((SECTIONS_N + 1))
+else
+section_begin "$SECTION_NAME"
+if [ "$SECTION_ACTIVE" = 1 ]; then
+hierarchy_section
+fi
+section_end
+fi
+
+# ---- review thread resolution: identity guard, list and resolve -----------
+SECTION_NAME='review thread resolution (list, resolve)'
+if [ "$PARALLEL" = 1 ]; then
+  ( _P0=$PASS; _F0=$FAIL; section_begin "$SECTION_NAME"; if [ "$SECTION_ACTIVE" = 1 ]; then
+review_resolve_section
+  fi
+  echo "$((PASS - _P0)) $((FAIL - _F0))" > "$WORK/.pl-$SECTIONS_N.cnt"
+  ) >> "$WORK/.pl-$SECTIONS_N.log" 2>&1 &
+  SECTIONS_N=$((SECTIONS_N + 1))
+else
+section_begin "$SECTION_NAME"
+if [ "$SECTION_ACTIVE" = 1 ]; then
+review_resolve_section
 fi
 section_end
 fi

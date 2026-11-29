@@ -334,6 +334,41 @@ pc_out=$(PATH="$TMP/ghbin:$PATH" bash .github/scripts/post/post-comment.sh 42 "$
 check "fix: post-comment extracts the id from the URL" "comment_id=123456" \
   "$(printf '%s\n' "$pc_out" | grep '^comment_id=')"
 
+# Merge endpoint: one on-demand set, reached only under a merge order, with
+# one sanctioned dispatch path.
+check "merge: the endpoint is its own set" yes \
+  "$([ -f .github/prompts/parts/agentlib-merge.md ] && [ "$(grep -cx 'agentlib-merge' .github/prompts/manifests/agentlib-merge.manifest | tr -d ' ')" = 1 ] && echo yes || echo no)"
+check "merge: the home lane writes the set, the guest lane does not" yes \
+  "$(grep -q 'assemble-prompt.sh agentlib-merge .* > /tmp/instructions/merge.md' .github/workflows/bot-reply.yml && ! grep -q 'agentlib-merge\|instructions/merge.md' .github/workflows/bot-reply-guest.yml && echo yes || echo no)"
+check "merge: brief, mission and contributor set name the same file" "3" \
+  "$(grep -l '/tmp/instructions/merge.md' .github/prompts/security-brief.md .github/prompts/parts/mission-agent.md .github/prompts/parts/agentlib-contribute.md | wc -l | tr -d ' ')"
+check "merge: the mission calls the order a finish line, not a strategy" yes \
+  "$(grep -q 'A merge order is a finish line, not a strategy' .github/prompts/parts/mission-agent.md && echo yes || echo no)"
+check "merge: the gate pins the head it reviewed and refuses bypass" yes \
+  "$(grep -q -- '--match-head-commit' .github/prompts/parts/agentlib-merge.md && grep -q 'Never `--admin`' .github/prompts/parts/agentlib-merge.md && echo yes || echo no)"
+check "merge: the gate merges only from a CLEAN state the session reads itself" yes \
+  "$(grep -q 'mergeStateStatus: CLEAN' .github/prompts/parts/agentlib-merge.md && grep -q 'evaluated per viewer' .github/prompts/parts/agentlib-merge.md && echo yes || echo no)"
+check "merge: the brief's dispatch exception names the script; the guest brief has none" yes \
+  "$(grep -q 'One exception, and only under a maintainer'"'"'s merge order: `/tmp/post/run-compliance.sh`' .github/prompts/security-brief.md && ! grep -q 'run-compliance' .github/prompts/security-brief-guest.md && echo yes || echo no)"
+check "merge: direct workflow dispatch stays denied in the permission profile" yes \
+  "$(grep -q '"gh workflow\*": "deny"' .github/actions/bot-setup/permissions.example.json && echo yes || echo no)"
+check "merge: the compliance lane takes a dispatch with only the PR number" yes \
+  "$(grep -q 'empty for manual runs' .github/workflows/compliance-check.yml && echo yes || echo no)"
+
+# Issue hierarchy: a skill where structure is managed, never in the guest lane.
+check "hierarchy: the skill is declared where issues are managed and discussed" "2" \
+  "$(for m in issue-comment bot-reply; do grep -qx 'skill:hierarchy' ".github/prompts/manifests/$m.manifest" && echo x; done | wc -l | tr -d ' ')"
+check "hierarchy: the guest lane declares no hierarchy skill" "0" \
+  "$(grep -lx 'skill:hierarchy' .github/prompts/manifests/bot-reply-guest.manifest | wc -l | tr -d ' ')"
+check "hierarchy: the skill has a meta, framing and body" yes \
+  "$(for f in meta.yml framing-skill.md body.md; do [ -f ".github/prompts/skills/hierarchy/$f" ] || exit 1; done && echo yes || echo no)"
+check "hierarchy: the skill teaches the tool, never raw mutations" yes \
+  "$([ "$(grep -c 'gh api graphql' .github/prompts/skills/hierarchy/body.md)" = 0 ] && grep -q '/tmp/post/link-issue.sh add-subissue' .github/prompts/skills/hierarchy/body.md && echo yes || echo no)"
+check "hierarchy: both missions name the block and the skill" "2" \
+  "$(for f in mission-agent mission-analyst; do p=.github/prompts/parts/$f.md; grep -q 'issue_hierarchy>' "$p" && grep -q 'mirrobot-hierarchy' "$p" && echo x; done | wc -l | tr -d ' ')"
+check "hierarchy: the analyst may link issues and says so" yes \
+  "$(grep -q 'issue links are yours to apply' .github/prompts/parts/mission-analyst.md && grep -q 'mirrobot-hierarchy' .github/prompts/parts/mission-analyst.md && echo yes || echo no)"
+
 # prune superseded prompt-cache generations (keep only the current key)
 ls -dt "$FIXROOT"/prompts-* 2>/dev/null | awk 'NR>1' | xargs -r rm -rf
 
