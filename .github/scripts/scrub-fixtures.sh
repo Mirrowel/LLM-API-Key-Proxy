@@ -39,7 +39,29 @@ WORK="$(mktemp -d)"
 trap 'rm -rf "$WORK"' EXIT
 PASS=0; FAIL=0
 
-check() { if [ "$2" = "$3" ]; then echo "PASS: $1"; PASS=$((PASS+1)); else echo "FAIL: $1"; echo "  want=[$2]"; echo "  got =[$3]"; FAIL=$((FAIL+1)); fi; }
+check() {
+  # A section may fold all its assertions into one row-family check: it sets
+  # ROW_MODE=1, its unchanged check calls accumulate rows, and one
+  # flush_rows at the end reports the family. Diagnostics stay per row.
+  if [ "${ROW_MODE:-0}" = 1 ]; then row "$2" "$1" "$3"; return; fi
+  if [ "$2" = "$3" ]; then echo "PASS: $1"; PASS=$((PASS+1)); else echo "FAIL: $1"; echo "  want=[$2]"; echo "  got =[$3]"; FAIL=$((FAIL+1)); fi
+}
+# Row aggregator: many assertions, one pass/fail per family. A mismatch
+# prints every failing row with its label, so a red still names the lane or
+# vector. Rows are "want|label|actual"; label must not contain '|'.
+ROWS=""
+row() { local a; a=$(printf '%s' "$3" | tr '\n' ' '); ROWS="${ROWS}$1|$2|$a"$'\n'; }
+flush_rows() { # label
+  local want desc actual miss="" n=0
+  while IFS='|' read -r want desc actual; do
+    [ -n "$want" ] || continue
+    n=$((n+1))
+    [ "$want" = "$actual" ] || miss="$miss"$'\n'"  - $desc (want $want, got ${actual:-<empty>})"
+  done <<< "$ROWS"
+  ROWS=""; ROW_MODE=0
+  if [ -z "$miss" ]; then echo "PASS: $1 ($n rows)"; PASS=$((PASS+1))
+  else echo "FAIL: $1$miss"; FAIL=$((FAIL+1)); fi
+}
 
 sdk_step() { awk -v n="$1" 'index($0, "    - name: " n) { f=1; print; next } f && /^    - name: / { f=0 } f' "$ACTION"; }
 sdk_section() {
@@ -1105,8 +1127,8 @@ section_end
 
 # ---- stub->review dispatch contract (drift tripwire) --------------------------
 SECTION_NAME='stub->review dispatch contract (drift tripwire)'
-if [ "$PARALLEL" = 1 ]; then
-  ( _P0=$PASS; _F0=$FAIL; section_begin "$SECTION_NAME"; if [ "$SECTION_ACTIVE" = 1 ]; then
+sec_01_stub_review_dispatch_contract_drift_trip() {
+ROW_MODE=1
 # The stub dispatches PR Review directly (dispatch IS the decision: declined
 # events never trigger it). These pins catch the two dangerous drifts:
 # (a) pr-review regaining a workflow_run listener while the stub's run-name
@@ -1119,26 +1141,16 @@ check "stub: label gate + decide/signal steps intact"        yes "$(grep -c "Age
 check "review: NO workflow_run listener (dispatch only)"     no  "$(grep -q 'workflow_run:' "$PRWF" && echo yes || echo no)"
 check "review: auto context keyed on source=stub input"      yes "$(grep -q "inputs.source == 'stub'" "$PRWF" && echo yes || echo no)"
 
-  fi
+flush_rows "stub->review dispatch contract (drift tripwire): 6 assertions folded, all must hold"
+}
+if [ "$PARALLEL" = 1 ]; then
+  ( _P0=$PASS; _F0=$FAIL; section_begin "$SECTION_NAME"; if [ "$SECTION_ACTIVE" = 1 ]; then sec_01_stub_review_dispatch_contract_drift_trip; fi
   echo "$((PASS - _P0)) $((FAIL - _F0))" > "$WORK/.pl-$SECTIONS_N.cnt"
   ) >> "$WORK/.pl-$SECTIONS_N.log" 2>&1 &
   SECTIONS_N=$((SECTIONS_N + 1))
 else
 section_begin "$SECTION_NAME"
-if [ "$SECTION_ACTIVE" = 1 ]; then
-# The stub dispatches PR Review directly (dispatch IS the decision: declined
-# events never trigger it). These pins catch the two dangerous drifts:
-# (a) pr-review regaining a workflow_run listener while the stub's run-name
-#     still carries '#N' for declined runs (every synchronize would wake);
-# (b) the honest stub losing the default-branch --ref or the source=stub tag.
-check "stub: dispatches pr-review with default-branch ref" yes "$(grep -q 'gh workflow run pr-review.yml' "$STUBWF" && grep -q -- '--ref "$DEFAULT_BRANCH"' "$STUBWF" && echo yes || echo no)"
-check "stub: default branch sourced from repository payload" yes "$(grep -q 'repository.default_branch' "$STUBWF" && echo yes || echo no)"
-check "stub: tags dispatch source=stub"                     yes "$(grep -q -- '-f source=stub' "$STUBWF" && echo yes || echo no)"
-check "stub: label gate + decide/signal steps intact"        yes "$(grep -c "Agent Monitored" "$STUBWF" | awk '{ print ($1 >= 2) ? "yes" : "no" }')"
-check "review: NO workflow_run listener (dispatch only)"     no  "$(grep -q 'workflow_run:' "$PRWF" && echo yes || echo no)"
-check "review: auto context keyed on source=stub input"      yes "$(grep -q "inputs.source == 'stub'" "$PRWF" && echo yes || echo no)"
-
-fi
+if [ "$SECTION_ACTIVE" = 1 ]; then sec_01_stub_review_dispatch_contract_drift_trip; fi
 section_end
 fi
 
@@ -1198,112 +1210,106 @@ PYEOF
 
 # ---- share-link filter contract (drift tripwire) ---------------------------
 SECTION_NAME='share-link filter contract (drift tripwire)'
-if [ "$PARALLEL" = 1 ]; then
-  ( _P0=$PASS; _F0=$FAIL; section_begin "$SECTION_NAME"; if [ "$SECTION_ACTIVE" = 1 ]; then
+sec_02_share_link_filter_contract_drift_tripwir() {
 # Every opencode run invocation MUST pipe through the trusted /tmp copy
 # of share-filter.sh (redaction + banner masking; the dead share-URL capture is
 # gone), every agent step must pass the SESSION_ARTIFACT_PUBKEY secret, and the summary step
-# must exist to surface the encrypted block on the run page.
+# must exist to surface the encrypted block on the run page. Lane wiring is a
+# matrix: rows accumulate per lane and check every family once (a failure
+# names the lane), so adding a lane means adding it to this loop, nothing else.
 for wf in pr-review bot-reply bot-reply-guest compliance-check issue-comment; do
   WFF="$SCRIPT_DIR/../workflows/$wf.yml"
   # The agent-key each workflow passes to bot-setup (per-agent model
   # resolution): it must be the workflow's OWN identity, never a copy-paste
   # neighbor's.
   case "$wf" in
-    pr-review)       AGENT_KEY="pr-review" ;;
-    bot-reply)       AGENT_KEY="bot-reply" ;;
+    pr-review)        AGENT_KEY="pr-review" ;;
+    bot-reply)        AGENT_KEY="bot-reply" ;;
     compliance-check) AGENT_KEY="compliance-check" ;;
-    issue-comment)   AGENT_KEY="issue-comment" ;;
-    bot-reply-guest) AGENT_KEY="bot-reply" ;;  # guest lane shares the conversational model key
+    issue-comment)    AGENT_KEY="issue-comment" ;;
+    bot-reply-guest)  AGENT_KEY="bot-reply" ;;  # guest lane shares the conversational model key
   esac
-  check "share: $wf pipes run through filter"   yes "$(grep -q 'opencode run -.*| bash /tmp/share-filter.sh' "$WFF" && echo yes || echo no)"
-  # opencode prints status/model banners on STDERR (TUI/status channel): the
-  # merge is load-bearing - without 2>&1 those lines bypass the filter
-  # (the dead --share URL capture is gone; redaction stays).
-  check "share: $wf merges stderr into filter"      yes "$(grep -q 'opencode run -.*2>&1 | bash /tmp/share-filter.sh' "$WFF" && echo yes || echo no)"
-  # "PR #{0}" inside an UNQUOTED scalar truncates the value at the YAML
-  # comment marker (" #") - the workflow file goes invalid and every push
-  # red-Xes with 0 jobs (live-caught on bot-reply). Values carrying # in
-  # expressions must be quoted.
-  check "share: $wf passes SESSION_ARTIFACT_PUBKEY env"  yes "$(grep -q 'SESSION_ARTIFACT_PUBKEY: \${{ secrets.SESSION_ARTIFACT_PUBKEY }}' "$WFF" && echo yes || echo no)"
-  check "share: $wf copies filter to /tmp"         yes "$(grep -q 'cp .github/scripts/share-filter.sh /tmp/share-filter.sh' "$WFF" && echo yes || echo no)"
-  check "share: $wf has summary step"              yes "$(grep -q 'Share link summary' "$WFF" && echo yes || echo no)"
-  check "summary: $wf writes session meta to summary" yes "$(grep -q 'session-meta.txt" >> "$GITHUB_STEP_SUMMARY"' "$WFF" && echo yes || echo no)"
-  check "summary: $wf surfaces export failures"      yes "$(grep -q 'session-export-error.txt' "$WFF" && echo yes || echo no)"
+  # Why: opencode prints status/model banners on STDERR (TUI/status channel);
+  # the merge is load-bearing - without 2>&1 those lines bypass the filter.
+  row yes "share: $wf pipes the run through /tmp/share-filter.sh" "$(grep -q 'opencode run -.*| bash /tmp/share-filter.sh' "$WFF" && echo yes || echo no)"
+  row yes "share: $wf merges stderr into the filter"  "$(grep -q 'opencode run -.*2>&1 | bash /tmp/share-filter.sh' "$WFF" && echo yes || echo no)"
+  row yes "share: $wf sets pipefail in the session step" "$(grep -B15 'opencode run -' "$WFF" | grep -q 'set -o pipefail' && echo yes || echo no)"
+  row yes "share: $wf copies the filter to /tmp"      "$(grep -q 'cp .github/scripts/share-filter.sh /tmp/share-filter.sh' "$WFF" && echo yes || echo no)"
+  row yes "share: $wf passes SESSION_ARTIFACT_PUBKEY to the session" "$(grep -q 'SESSION_ARTIFACT_PUBKEY: \${{ secrets.SESSION_ARTIFACT_PUBKEY }}' "$WFF" && echo yes || echo no)"
+  row yes "summary: $wf has the summary step"         "$(grep -q 'Share link summary' "$WFF" && echo yes || echo no)"
+  row yes "summary: $wf writes session meta"          "$(grep -q 'session-meta.txt" >> "$GITHUB_STEP_SUMMARY"' "$WFF" && echo yes || echo no)"
+  row yes "summary: $wf surfaces export failures"     "$(grep -q 'session-export-error.txt' "$WFF" && echo yes || echo no)"
   if [ "$wf" = bot-reply-guest ]; then
-    check "summary: $wf uses RUNNER_TEMP (no unset TMP_DIR)" no "$(grep -q 'TMP_DIR' "$WFF" && echo yes || echo no)"
+    row no "summary: $wf has no unset TMP_DIR"        "$(grep -q 'TMP_DIR' "$WFF" && echo yes || echo no)"
   fi
-  check "share: $wf no dead SHARE_CTX envs"        yes "$(grep -q 'SHARE_CTX' "$WFF" && echo no || echo yes)"
-  check "share: filter has no dead capture path"   yes "$(grep -q 'opncd\|MRB1' "$SCRIPT_DIR/share-filter.sh" && echo no || echo yes)"
-  check "share: filter keeps boot sentinel"        yes "$(grep -q 'oc-booted' "$SCRIPT_DIR/share-filter.sh" && echo yes || echo no)"
-  check "share: $wf step sets pipefail"            yes "$(grep -B15 'opencode run -' "$WFF" | grep -q 'set -o pipefail' && echo yes || echo no)"
+  row yes "lifecycle: $wf has the boot-sentinel waiter" "$(grep -q 'bash /tmp/opencode-cleanup.sh waiter' "$WFF" && grep -q 'cp .github/scripts/opencode-cleanup.sh /tmp/opencode-cleanup.sh' "$WFF" && echo yes || echo no)"
+  row yes "lifecycle: $wf has the post-run cleanup step" "$(grep -q 'Post-run cleanup and usage stats' "$WFF" && echo yes || echo no)"
+  row yes "lifecycle: $wf cleanup runs always()"      "$(grep -A5 'Post-run cleanup and usage stats' "$WFF" | grep -q 'if: always()' && echo yes || echo no)"
+  # Bare stats only: --models would EXPOSE model names; --days is pointless
+  # on a fresh runner (history = this run).
+  row no  "stats: $wf runs bare stats (no --models)"  "$(grep -q 'stats --models' "$WFF" && echo yes || echo no)"
+  row no  "stats: $wf runs bare stats (no --days)"    "$(grep -q 'stats --days' "$WFF" && echo yes || echo no)"
+  # Pause gate: the agent's brain skips visibly; rails (stub/gate) stay on.
+  row yes "pause: $wf job gated on AGENT_PAUSED"      "$(grep -q "vars.AGENT_PAUSED != 'true'" "$WFF" && echo yes || echo no)"
+  row yes "models: $wf passes its own agent-key"      "$(grep -q "agent-key: $AGENT_KEY" "$WFF" && echo yes || echo no)"
+  row yes "models: $wf passes AGENT_MODELS_JSON"      "$(grep -q 'agent-models-json: \${{ vars.AGENT_MODELS_JSON }}' "$WFF" && echo yes || echo no)"
+  row yes "packs: $wf wires CONTENT_PACKS"            "$(grep -q 'content-packs: \${{ vars.CONTENT_PACKS }}' "$WFF" && echo yes || echo no)"
+  row yes "packs: $wf wires the pack token"           "$(grep -q 'content-pack-token: \${{ secrets.CONTENT_PACK_TOKEN }}' "$WFF" && echo yes || echo no)"
+  row yes "packs: $wf wires the private pack secret"  "$(grep -q 'private-content-packs: \${{ secrets.CONTENT_PACKS_PRIVATE }}' "$WFF" && echo yes || echo no)"
+  row no  "packs: $wf carries no retired plugin var"  "$(grep -q 'OPENCODE_PLUGINS_JSON' "$WFF" && echo yes || echo no)"
   # Live-share announcer: the encrypted share URL must surface MID-RUN
   # (notice + step summary, ciphertext only) so the operator can watch
   # live; the watcher is killed when the session pipe ends.
-  check "share: $wf copies announcer to /tmp"       yes "$(grep -q 'cp .github/scripts/live-share-announce.sh /tmp/live-share-announce.sh' "$WFF" && echo yes || echo no)"
-  check "share: $wf starts announcer pre-session"   yes "$(grep -q 'bash /tmp/live-share-announce.sh & ANNOUNCER=' "$WFF" && echo yes || echo no)"
-  check "share: $wf kills announcer post-session"   yes "$(grep -q 'kill "$ANNOUNCER"' "$WFF" && echo yes || echo no)"
-  check "share: $wf session env has announce pubkey" yes "$(grep -q 'SESSION_ARTIFACT_PUBKEY: \${{ secrets.SESSION_ARTIFACT_PUBKEY }}' "$WFF" && echo yes || echo no)"
-check "share: announcer never echoes a raw URL"    yes "$(grep -q 'printf.*\$url.*\$url' "$SCRIPT_DIR/live-share-announce.sh" && echo no || echo yes)"
-check "share: announcer stays notice-only"         yes "$(grep -q 'GITHUB_STEP_SUMMARY' "$SCRIPT_DIR/live-share-announce.sh" && echo no || echo yes)"
-check "share: announcer encrypts with the pubkey"  yes "$(grep -q 'pkeyutl -encrypt' "$SCRIPT_DIR/live-share-announce.sh" && grep -q 'SESSION_ARTIFACT_PUBKEY' "$SCRIPT_DIR/live-share-announce.sh" && echo yes || echo no)"
-
-  # ---- per-agent models + plugins + config lifecycle (bot-setup contract) ----
-  check "models: $wf passes its agent-key"         yes "$(grep -q "agent-key: $AGENT_KEY" "$WFF" && echo yes || echo no)"
-  check "models: $wf passes AGENT_MODELS_JSON"     yes "$(grep -q 'agent-models-json: \${{ vars.AGENT_MODELS_JSON }}' "$WFF" && echo yes || echo no)"
-  check "packs: $wf wires CONTENT_PACKS"            yes "$(grep -q 'content-packs: \${{ vars.CONTENT_PACKS }}' "$WFF" && echo yes || echo no)"
-  check "packs: $wf wires the pack token"           yes "$(grep -q 'content-pack-token: \${{ secrets.CONTENT_PACK_TOKEN }}' "$WFF" && echo yes || echo no)"
-  check "packs: $wf wires the private pack secret"      yes "$(grep -q 'private-content-packs: \${{ secrets.CONTENT_PACKS_PRIVATE }}' "$WFF" && echo yes || echo no)"
-  check "packs: $wf carries no retired plugin var"  no  "$(grep -q 'OPENCODE_PLUGINS_JSON' "$WFF" && echo yes || echo no)"
-  # Config lifecycle: opencode reads config+plugins once at boot; the
-  # boot-sentinel waiter + post-run cleanup guarantee the sensitive files
-  # do not survive the run.
-  # The waiter logic lives in the shared trusted artifact
-  # (opencode-cleanup.sh); workflows must background it and copy it to /tmp.
-  check "lifecycle: $wf has boot-sentinel waiter"  yes "$(grep -q 'bash /tmp/opencode-cleanup.sh waiter' "$WFF" && grep -q 'cp .github/scripts/opencode-cleanup.sh /tmp/opencode-cleanup.sh' "$WFF" && echo yes || echo no)"
-  check "lifecycle: $wf post-run cleanup step"     yes "$(grep -q 'Post-run cleanup and usage stats' "$WFF" && echo yes || echo no)"
-  check "lifecycle: $wf cleanup is always()"       yes "$(grep -A5 'Post-run cleanup and usage stats' "$WFF" | grep -q 'if: always()' && echo yes || echo no)"
-  # Bare stats only: --models would EXPOSE model names; --days is pointless
-  # on a fresh runner (history = this run).
-  check "stats: $wf runs bare stats (no --models)" no  "$(grep -q 'stats --models' "$WFF" && echo yes || echo no)"
-  check "stats: $wf runs bare stats (no --days)"   no  "$(grep -q 'stats --days' "$WFF" && echo yes || echo no)"
-  # Pause gate: the agent's brain skips visibly; rails (stub/gate) stay on.
-  check "pause: $wf job gated on AGENT_PAUSED"     yes "$(grep -q "vars.AGENT_PAUSED != 'true'" "$WFF" && echo yes || echo no)"
+  row yes "share: $wf copies the announcer to /tmp"   "$(grep -q 'cp .github/scripts/live-share-announce.sh /tmp/live-share-announce.sh' "$WFF" && echo yes || echo no)"
+  row yes "share: $wf starts the announcer pre-session" "$(grep -q 'bash /tmp/live-share-announce.sh & ANNOUNCER=' "$WFF" && echo yes || echo no)"
+  row yes "share: $wf kills the announcer post-session" "$(grep -q 'kill "$ANNOUNCER"' "$WFF" && echo yes || echo no)"
+  row yes "share: $wf announcer env has the pubkey"   "$(grep -q 'SESSION_ARTIFACT_PUBKEY: \${{ secrets.SESSION_ARTIFACT_PUBKEY }}' "$WFF" && echo yes || echo no)"
+  row no  "share: $wf has no dead SHARE_CTX envs"     "$(grep -q 'SHARE_CTX' "$WFF" && echo yes || echo no)"
   # ---- OpenShare live-sharing + passive-artifact contract ----
-  check "openshare: $wf passes config secret"      yes "$(grep -q 'openshare-config-json: \${{ secrets.OPENSHARE_CONFIG_JSON }}' "$WFF" && echo yes || echo no)"
-  check "openshare: $wf session urlFile env"       yes "$(grep -q 'OPENSHARE_URL_FILE: \${{ runner.temp }}/openshare-urls.txt' "$WFF" && echo yes || echo no)"
-  check "openshare: $wf session spool env"         yes "$(grep -q 'OPENSHARE_SPOOL_DIR: \${{ runner.temp }}/openshare-spool' "$WFF" && echo yes || echo no)"
-  check "openshare: $wf copies exporter to /tmp"   yes "$(grep -q 'cp .github/scripts/export-session.py /tmp/export-session.py' "$WFF" && echo yes || echo no)"
-  check "openshare: $wf passive export step"       yes "$(grep -q 'Passive session export (encrypted artifact)' "$WFF" && echo yes || echo no)"
-  check "openshare: $wf passive runs always()"     yes "$(grep -A6 'Passive session export' "$WFF" | grep -q 'if: always()' && echo yes || echo no)"
-  check "openshare: $wf passive toggle respected"  yes "$(grep -q "OPENSHARE_PASSIVE != 'false'" "$WFF" && echo yes || echo no)"
-  check "openshare: $wf passive uses --url-file"   yes "$(grep -A20 'Passive session export' "$WFF" | grep -q -- '--url-file' && ! grep -A20 'Passive session export' "$WFF" | grep -q -- '--live-url' && echo yes || echo no)"
-  check "openshare: $wf passive passes bundle env" yes "$(grep -q 'OPENSHARE_BUNDLE_URL: \${{ vars.OPENSHARE_BUNDLE_URL' "$WFF" && echo yes || echo no)"
-  check "openshare: $wf passive passes cfg secret" yes "$(grep -q 'OPENSHARE_CONFIG: \${{ secrets.OPENSHARE_CONFIG_JSON }}' "$WFF" && echo yes || echo no)"
-  check "openshare: $wf bundle-url input wired"    yes "$(grep -q 'openshare-bundle-url: \${{ vars.OPENSHARE_BUNDLE_URL' "$WFF" && echo yes || echo no)"
-  check "openshare: $wf passive never fails run"   yes "$(grep -A6 'Passive session export' "$WFF" | grep -q 'continue-on-error: true' && echo yes || echo no)"
-  check "openshare: $wf artifact upload wired"     yes "$(grep -q 'name: session-\${{ github.run_id }}.enc' "$WFF" && grep -q 'if-no-files-found: ignore' "$WFF" && echo yes || echo no)"
+  row yes "openshare: $wf passes the config secret"   "$(grep -q 'openshare-config-json: \${{ secrets.OPENSHARE_CONFIG_JSON }}' "$WFF" && echo yes || echo no)"
+  row yes "openshare: $wf session urlFile env"        "$(grep -q 'OPENSHARE_URL_FILE: \${{ runner.temp }}/openshare-urls.txt' "$WFF" && echo yes || echo no)"
+  row yes "openshare: $wf session spool env"          "$(grep -q 'OPENSHARE_SPOOL_DIR: \${{ runner.temp }}/openshare-spool' "$WFF" && echo yes || echo no)"
+  row yes "openshare: $wf copies the exporter to /tmp" "$(grep -q 'cp .github/scripts/export-session.py /tmp/export-session.py' "$WFF" && echo yes || echo no)"
+  row yes "openshare: $wf has the passive export step" "$(grep -q 'Passive session export (encrypted artifact)' "$WFF" && echo yes || echo no)"
+  row yes "openshare: $wf passive runs always()"      "$(grep -A6 'Passive session export' "$WFF" | grep -q 'if: always()' && echo yes || echo no)"
+  row yes "openshare: $wf passive respects the toggle" "$(grep -q "OPENSHARE_PASSIVE != 'false'" "$WFF" && echo yes || echo no)"
+  row yes "openshare: $wf passive uses --url-file"    "$(grep -A20 'Passive session export' "$WFF" | grep -q -- '--url-file' && ! grep -A20 'Passive session export' "$WFF" | grep -q -- '--live-url' && echo yes || echo no)"
+  row yes "openshare: $wf passive passes bundle env"  "$(grep -q 'OPENSHARE_BUNDLE_URL: \${{ vars.OPENSHARE_BUNDLE_URL' "$WFF" && echo yes || echo no)"
+  row yes "openshare: $wf passive passes the cfg secret" "$(grep -q 'OPENSHARE_CONFIG: \${{ secrets.OPENSHARE_CONFIG_JSON }}' "$WFF" && echo yes || echo no)"
+  row yes "openshare: $wf bundle-url input wired"     "$(grep -q 'openshare-bundle-url: \${{ vars.OPENSHARE_BUNDLE_URL' "$WFF" && echo yes || echo no)"
+  row yes "openshare: $wf passive never fails the run" "$(grep -A6 'Passive session export' "$WFF" | grep -q 'continue-on-error: true' && echo yes || echo no)"
+  row yes "openshare: $wf artifact upload wired"      "$(grep -q 'name: session-\${{ github.run_id }}.enc' "$WFF" && grep -q 'if-no-files-found: ignore' "$WFF" && echo yes || echo no)"
 done
+flush_rows "share: all five lanes keep the session pipe, the summary, the announcer and the passive artifact wired"
+
+# Lane-invariant centerpieces: one file, one answer, checked once.
+row yes "share: filter has no dead capture path"      "$(grep -q 'opncd\|MRB1' "$SCRIPT_DIR/share-filter.sh" && echo no || echo yes)"
+row yes "share: filter keeps the boot sentinel"       "$(grep -q 'oc-booted' "$SCRIPT_DIR/share-filter.sh" && echo yes || echo no)"
+row yes "share: the announcer never echoes a raw URL" "$(grep -q 'printf.*\$url.*\$url' "$SCRIPT_DIR/live-share-announce.sh" && echo no || echo yes)"
+row yes "share: the announcer stays notice-only"      "$(grep -q 'GITHUB_STEP_SUMMARY' "$SCRIPT_DIR/live-share-announce.sh" && echo no || echo yes)"
+row yes "share: the announcer encrypts with the pubkey" "$(grep -q 'pkeyutl -encrypt' "$SCRIPT_DIR/live-share-announce.sh" && grep -q 'SESSION_ARTIFACT_PUBKEY' "$SCRIPT_DIR/live-share-announce.sh" && echo yes || echo no)"
+flush_rows "share: the single centerpieces (filter, announcer) stay sound"
 
 # ---- OpenShare bot-setup contract (fetch + adjacent config + masks) -------
 ACT="$SCRIPT_DIR/../actions/bot-setup/action.yml"
-check "openshare: action declares input"             yes "$(grep -q '  openshare-config-json:' "$ACT" && echo yes || echo no)"
-check "openshare: bundle-url input declared"          yes "$(grep -q '  openshare-bundle-url:' "$ACT" && echo yes || echo no)"
-check "openshare: master fetch stays the default"      yes "$(grep -q 'OPENSHARE_BUNDLE_URL:-https://raw.githubusercontent.com/Mirrowel/OpenShare/master' "$ACT" && echo yes || echo no)"
-check "openshare: env auth belt removed"               yes "$(sed -n '/Prepare OpenShare plugin/,/plugin registered/p' "$ACT" | grep -q 'OPENSHARE_AUTH_LOGIN' && echo no || echo yes)"
-check "openshare: fetch failure degrades (warning)"  yes "$(grep -B2 -A2 'bundle fetch failed' "$ACT" | grep -q '::warning' && echo yes || echo no)"
-check "openshare: config written adjacent to plugin" yes "$(sed -n '/Prepare OpenShare plugin/,/plugin registered/p' "$ACT" | grep -q '\$PLUGINS_DIR/openshare.config.json' && echo yes || echo no)"
-check "openshare: credential leaves add-masked"      yes "$(sed -n '/Prepare OpenShare plugin/,/plugin registered/p' "$ACT" | grep -q '::add-mask' && echo yes || echo no)"
-check "openshare: plugin registered idempotently"    yes "$(sed -n '/Prepare OpenShare plugin/,/plugin registered/p' "$ACT" | grep -q 'index(\$p)' && echo yes || echo no)"
+row yes "openshare: action declares the config input"     "$(grep -q '  openshare-config-json:' "$ACT" && echo yes || echo no)"
+row yes "openshare: action declares the bundle-url input" "$(grep -q '  openshare-bundle-url:' "$ACT" && echo yes || echo no)"
+row yes "openshare: master fetch stays the default"       "$(grep -q 'OPENSHARE_BUNDLE_URL:-https://raw.githubusercontent.com/Mirrowel/OpenShare/master' "$ACT" && echo yes || echo no)"
+row yes "openshare: env auth belt removed"                "$(sed -n '/Prepare OpenShare plugin/,/plugin registered/p' "$ACT" | grep -q 'OPENSHARE_AUTH_LOGIN' && echo no || echo yes)"
+row yes "openshare: fetch failure degrades to a warning"  "$(grep -B2 -A2 'bundle fetch failed' "$ACT" | grep -q '::warning' && echo yes || echo no)"
+row yes "openshare: config written adjacent to the plugin" "$(sed -n '/Prepare OpenShare plugin/,/plugin registered/p' "$ACT" | grep -q '\$PLUGINS_DIR/openshare.config.json' && echo yes || echo no)"
+row yes "openshare: credential leaves are add-masked"     "$(sed -n '/Prepare OpenShare plugin/,/plugin registered/p' "$ACT" | grep -q '::add-mask' && echo yes || echo no)"
+row yes "openshare: plugin registered idempotently"       "$(sed -n '/Prepare OpenShare plugin/,/plugin registered/p' "$ACT" | grep -q 'index(\$p)' && echo yes || echo no)"
 # raw.githubusercontent.com answers 429 to hosted-runner addresses in windows
 # that outlast a quick retry loop (a run lost its live share to four attempts
 # inside seven seconds). The download runs in the background, spreads its
 # retries over a minute, and the staging step collects it right before the
 # report boot without ever failing the run.
-check "openshare: download retries spread over a minute, in the background" yes "$(sdk_step 'Prepare OpenShare plugin' | grep -q 'nohup setsid' && [ "$(sdk_step 'Prepare OpenShare plugin' | grep -c 'for i in 1 2 3 4 5 6 7')" = 1 ] && echo yes || echo no)"
-check "openshare: staging waits for the download marker"            yes "$(sdk_step 'Stage OpenShare plugin' | grep -q 'openshare-bundle.done' && echo yes || echo no)"
-check "openshare: a failed download never fails the run"             yes "$(sdk_step 'Stage OpenShare plugin' | grep -q 'bundle fetch failed' && [ "$(sdk_step 'Stage OpenShare plugin' | grep -c 'exit 0')" -ge 3 ] && echo yes || echo no)"
-check "openshare: staging sits after the SDK restore, before the report" yes "$(awk '/name: Stage OpenShare plugin/{s=NR} /name: Restore the plugin SDK/{r=NR} /name: Wait for pack extensions and report/{w=NR} END{print (r && s && w && r < s && s < w) ? "yes" : "no"}' "$ACT")"
+row yes "openshare: download retries spread over a minute, in the background" "$(sdk_step 'Prepare OpenShare plugin' | grep -q 'nohup setsid' && [ "$(sdk_step 'Prepare OpenShare plugin' | grep -c 'for i in 1 2 3 4 5 6 7')" = 1 ] && echo yes || echo no)"
+row yes "openshare: staging waits for the download marker" "$(sdk_step 'Stage OpenShare plugin' | grep -q 'openshare-bundle.done' && echo yes || echo no)"
+row yes "openshare: a failed download never fails the run" "$(sdk_step 'Stage OpenShare plugin' | grep -q 'bundle fetch failed' && [ "$(sdk_step 'Stage OpenShare plugin' | grep -c 'exit 0')" -ge 3 ] && echo yes || echo no)"
+row yes "openshare: staging sits after the SDK restore, before the report" "$(awk '/name: Stage OpenShare plugin/{s=NR} /name: Restore the plugin SDK/{r=NR} /name: Wait for pack extensions and report/{w=NR} END{print (r && s && w && r < s && s < w) ? "yes" : "no"}' "$ACT")"
+flush_rows "openshare: the bot-setup download, staging and mask contract holds"
 
 # ---- OpenShare export-session v2 contract (behavioral + structural) -------
 # The passive artifact must emit OpenShare contract v2 (content-embedded
@@ -1311,13 +1317,14 @@ check "openshare: staging sits after the SDK restore, before the report" yes "$(
 # the newest ROOT session (a subagent child finishing last must never
 # become the export root).
 OSH_PROBE_OUT="$(osh_passive_probe "$SCRIPT_DIR/export-session.py" 2>&1)" || true
-check "openshare: exporter passive contract (probe)"   yes "$(printf '%s' "$OSH_PROBE_OUT" | grep -q '^ok$' && echo yes || echo no)"
-check "openshare: exporter picks newest ROOT session"  yes "$(grep -q 'WHERE parent_id IS NULL' "$SCRIPT_DIR/export-session.py" && echo yes || echo no)"
-check "openshare: exporter online tool fetch (ref)"    yes "$(grep -q 'TOOLS_ONLINE' "$SCRIPT_DIR/export-session.py" && grep -q 'osh-snapshot.mjs' "$SCRIPT_DIR/export-session.py" && echo yes || echo no)"
-check "openshare: exporter offline tool fetch (ref)"   yes "$(grep -q 'TOOLS_OFFLINE' "$SCRIPT_DIR/export-session.py" && grep -q 'osh-snapshot-local.mjs' "$SCRIPT_DIR/export-session.py" && grep -q 'osh-session.mjs' "$SCRIPT_DIR/export-session.py" && echo yes || echo no)"
-check "openshare: exporter dist from release asset"    yes "$(grep -q 'viewer-dist-' "$SCRIPT_DIR/export-session.py" && grep -q 'releases?per_page' "$SCRIPT_DIR/export-session.py" && echo yes || echo no)"
-check "openshare: exporter gate warning wired"         yes "$(grep -q '::warning::' "$SCRIPT_DIR/export-session.py" && grep -q 'NOT login-gated' "$SCRIPT_DIR/export-session.py" && echo yes || echo no)"
-check "openshare: exporter snapshot degrade note"      yes "$(grep -q 'raw exports intact' "$SCRIPT_DIR/export-session.py" && echo yes || echo no)"
+row yes "openshare: exporter passive contract (probe)"   "$(printf '%s' "$OSH_PROBE_OUT" | grep -q '^ok$' && echo yes || echo no)"
+row yes "openshare: exporter picks newest ROOT session"  "$(grep -q 'WHERE parent_id IS NULL' "$SCRIPT_DIR/export-session.py" && echo yes || echo no)"
+row yes "openshare: exporter online tool fetch (ref)"    "$(grep -q 'TOOLS_ONLINE' "$SCRIPT_DIR/export-session.py" && grep -q 'osh-snapshot.mjs' "$SCRIPT_DIR/export-session.py" && echo yes || echo no)"
+row yes "openshare: exporter offline tool fetch (ref)"   "$(grep -q 'TOOLS_OFFLINE' "$SCRIPT_DIR/export-session.py" && grep -q 'osh-snapshot-local.mjs' "$SCRIPT_DIR/export-session.py" && grep -q 'osh-session.mjs' "$SCRIPT_DIR/export-session.py" && echo yes || echo no)"
+row yes "openshare: exporter dist from release asset"    "$(grep -q 'viewer-dist-' "$SCRIPT_DIR/export-session.py" && grep -q 'releases?per_page' "$SCRIPT_DIR/export-session.py" && echo yes || echo no)"
+row yes "openshare: exporter gate warning wired"         "$(grep -q '::warning::' "$SCRIPT_DIR/export-session.py" && grep -q 'NOT login-gated' "$SCRIPT_DIR/export-session.py" && echo yes || echo no)"
+row yes "openshare: exporter snapshot degrade note"      "$(grep -q 'raw exports intact' "$SCRIPT_DIR/export-session.py" && echo yes || echo no)"
+flush_rows "openshare: the exporter keeps the v2 contract and its degrade paths"
 # A failed export must leave the reason where the summary step reads it
 # (the silent-butchered-summary class, live-caught on the proxy run).
 OSH_ERRDIR="$(mktemp -d)"
@@ -1325,13 +1332,14 @@ OSH_PYBIN=""
 for cand in python3 python; do "$cand" -c 'import sys' >/dev/null 2>&1 && { OSH_PYBIN="$cand"; break; }; done
 if [ -n "$OSH_PYBIN" ]; then
   ( unset SESSION_ARTIFACT_PUBKEY; RUNNER_TEMP="$OSH_ERRDIR" "$OSH_PYBIN" "$SCRIPT_DIR/export-session.py" --out-dir "$OSH_ERRDIR" --run-id 1 --repo t/r >/dev/null 2>&1 ) || true
-  check "openshare: exporter records failure reason"   yes "$(grep -q 'SESSION_ARTIFACT_PUBKEY' "$OSH_ERRDIR/session-export-error.txt" 2>/dev/null && echo yes || echo no)"
+  check "openshare: exporter records the failure reason" yes "$(grep -q 'SESSION_ARTIFACT_PUBKEY' "$OSH_ERRDIR/session-export-error.txt" 2>/dev/null && echo yes || echo no)"
 fi
 rm -rf "$OSH_ERRDIR"
 if [ -f "$SCRIPT_DIR/../../decrypt_share_link.py" ]; then
   # the decrypt tool is agent-repo-only (consuming repos skip these pins)
-  check "openshare: decrypt tool writes file:// library" yes "$(grep -q 'snapshot.html' "$SCRIPT_DIR/../../decrypt_share_link.py" && echo yes || echo no)"
-  check "openshare: decrypt tool serve is gone"         yes "$( ! grep -q 'ensure_local_server' "$SCRIPT_DIR/../../decrypt_share_link.py" && echo yes || echo no)"
+  row yes "openshare: decrypt tool writes a file:// library" "$(grep -q 'snapshot.html' "$SCRIPT_DIR/../../decrypt_share_link.py" && echo yes || echo no)"
+  row yes "openshare: decrypt tool serve is gone"            "$( ! grep -q 'ensure_local_server' "$SCRIPT_DIR/../../decrypt_share_link.py" && echo yes || echo no)"
+  flush_rows "openshare: the decrypt tool stays file://-first with no resident server"
 fi
 
 # ---- share-filter credential redaction (behavioral, live shapes) ----------
@@ -1350,189 +1358,31 @@ printf '%s\n' \
   '  "key": "short"' \
   | SESSION_ARTIFACT_PUBKEY="" bash "$SCRIPT_DIR/share-filter.sh" > "$SF_TEST_OUT" 2>/dev/null || true
 SF_BODY=$(grep -v '^::add-mask' "$SF_TEST_OUT")
-check "redact: ghp/x-access-token redacted"    yes "$(printf '%s' "$SF_BODY" | grep -q 'ghp_ABKvrGK' && echo no || echo yes)"
-check "redact: cr_ provider key pair redacted" yes "$(printf '%s' "$SF_BODY" | grep -q 'cr_abcdefghij' && echo no || echo yes)"
-check "redact: auth refresh pair redacted"     yes "$(printf '%s' "$SF_BODY" | grep -q 'verylongrefresh' && echo no || echo yes)"
-check "redact: dotted apiKey pair redacted"    yes "$(printf '%s' "$SF_BODY" | grep -q 'zaikey.value' && echo no || echo yes)"
-check "redact: [REDACTED] markers present"     yes "$(printf '%s' "$SF_BODY" | grep -q '\[REDACTED\]' && echo yes || echo no)"
-check "redact: prose passes through"           yes "$(printf '%s' "$SF_BODY" | grep -q 'concept in prose stays' && echo yes || echo no)"
-check "redact: short values untouched"         yes "$(printf '%s' "$SF_BODY" | grep -qF '"key": "short"' && echo yes || echo no)"
+row yes "redact: ghp/x-access-token pair"  "$(printf '%s' "$SF_BODY" | grep -q 'ghp_ABKvrGK' && echo no || echo yes)"
+row yes "redact: cr_ provider key pair"    "$(printf '%s' "$SF_BODY" | grep -q 'cr_abcdefghij' && echo no || echo yes)"
+row yes "redact: auth refresh pair"        "$(printf '%s' "$SF_BODY" | grep -q 'verylongrefresh' && echo no || echo yes)"
+row yes "redact: dotted apiKey pair"       "$(printf '%s' "$SF_BODY" | grep -q 'zaikey.value' && echo no || echo yes)"
+row yes "redact: [REDACTED] markers present" "$(printf '%s' "$SF_BODY" | grep -q '\[REDACTED\]' && echo yes || echo no)"
+flush_rows "redact: every live credential shape is redacted"
+row yes "redact: prose passes through"     "$(printf '%s' "$SF_BODY" | grep -q 'concept in prose stays' && echo yes || echo no)"
+row yes "redact: short values untouched"   "$(printf '%s' "$SF_BODY" | grep -qF '"key": "short"' && echo yes || echo no)"
+flush_rows "redact: prose and short values survive the filter"
 rm -f "$SF_TEST_OUT"
-
-  fi
+}
+if [ "$PARALLEL" = 1 ]; then
+  ( _P0=$PASS; _F0=$FAIL; section_begin "$SECTION_NAME"; if [ "$SECTION_ACTIVE" = 1 ]; then sec_02_share_link_filter_contract_drift_tripwir; fi
   echo "$((PASS - _P0)) $((FAIL - _F0))" > "$WORK/.pl-$SECTIONS_N.cnt"
   ) >> "$WORK/.pl-$SECTIONS_N.log" 2>&1 &
   SECTIONS_N=$((SECTIONS_N + 1))
 else
 section_begin "$SECTION_NAME"
-if [ "$SECTION_ACTIVE" = 1 ]; then
-# Every opencode run invocation MUST pipe through the trusted /tmp copy
-# of share-filter.sh (redaction + banner masking; the dead share-URL capture is
-# gone), every agent step must pass the SESSION_ARTIFACT_PUBKEY secret, and the summary step
-# must exist to surface the encrypted block on the run page.
-for wf in pr-review bot-reply bot-reply-guest compliance-check issue-comment; do
-  WFF="$SCRIPT_DIR/../workflows/$wf.yml"
-  # The agent-key each workflow passes to bot-setup (per-agent model
-  # resolution): it must be the workflow's OWN identity, never a copy-paste
-  # neighbor's.
-  case "$wf" in
-    pr-review)       AGENT_KEY="pr-review" ;;
-    bot-reply)       AGENT_KEY="bot-reply" ;;
-    compliance-check) AGENT_KEY="compliance-check" ;;
-    issue-comment)   AGENT_KEY="issue-comment" ;;
-    bot-reply-guest) AGENT_KEY="bot-reply" ;;  # guest lane shares the conversational model key
-  esac
-  check "share: $wf pipes run through filter"   yes "$(grep -q 'opencode run -.*| bash /tmp/share-filter.sh' "$WFF" && echo yes || echo no)"
-  # opencode prints status/model banners on STDERR (TUI/status channel): the
-  # merge is load-bearing - without 2>&1 those lines bypass the filter
-  # (the dead --share URL capture is gone; redaction stays).
-  check "share: $wf merges stderr into filter"      yes "$(grep -q 'opencode run -.*2>&1 | bash /tmp/share-filter.sh' "$WFF" && echo yes || echo no)"
-  # "PR #{0}" inside an UNQUOTED scalar truncates the value at the YAML
-  # comment marker (" #") - the workflow file goes invalid and every push
-  # red-Xes with 0 jobs (live-caught on bot-reply). Values carrying # in
-  # expressions must be quoted.
-  check "share: $wf passes SESSION_ARTIFACT_PUBKEY env"  yes "$(grep -q 'SESSION_ARTIFACT_PUBKEY: \${{ secrets.SESSION_ARTIFACT_PUBKEY }}' "$WFF" && echo yes || echo no)"
-  check "share: $wf copies filter to /tmp"         yes "$(grep -q 'cp .github/scripts/share-filter.sh /tmp/share-filter.sh' "$WFF" && echo yes || echo no)"
-  check "share: $wf has summary step"              yes "$(grep -q 'Share link summary' "$WFF" && echo yes || echo no)"
-  check "summary: $wf writes session meta to summary" yes "$(grep -q 'session-meta.txt" >> "$GITHUB_STEP_SUMMARY"' "$WFF" && echo yes || echo no)"
-  check "summary: $wf surfaces export failures"      yes "$(grep -q 'session-export-error.txt' "$WFF" && echo yes || echo no)"
-  if [ "$wf" = bot-reply-guest ]; then
-    check "summary: $wf uses RUNNER_TEMP (no unset TMP_DIR)" no "$(grep -q 'TMP_DIR' "$WFF" && echo yes || echo no)"
-  fi
-  check "share: $wf no dead SHARE_CTX envs"        yes "$(grep -q 'SHARE_CTX' "$WFF" && echo no || echo yes)"
-  check "share: filter has no dead capture path"   yes "$(grep -q 'opncd\|MRB1' "$SCRIPT_DIR/share-filter.sh" && echo no || echo yes)"
-  check "share: filter keeps boot sentinel"        yes "$(grep -q 'oc-booted' "$SCRIPT_DIR/share-filter.sh" && echo yes || echo no)"
-  check "share: $wf step sets pipefail"            yes "$(grep -B15 'opencode run -' "$WFF" | grep -q 'set -o pipefail' && echo yes || echo no)"
-  # Live-share announcer: the encrypted share URL must surface MID-RUN
-  # (notice + step summary, ciphertext only) so the operator can watch
-  # live; the watcher is killed when the session pipe ends.
-  check "share: $wf copies announcer to /tmp"       yes "$(grep -q 'cp .github/scripts/live-share-announce.sh /tmp/live-share-announce.sh' "$WFF" && echo yes || echo no)"
-  check "share: $wf starts announcer pre-session"   yes "$(grep -q 'bash /tmp/live-share-announce.sh & ANNOUNCER=' "$WFF" && echo yes || echo no)"
-  check "share: $wf kills announcer post-session"   yes "$(grep -q 'kill "$ANNOUNCER"' "$WFF" && echo yes || echo no)"
-  check "share: $wf session env has announce pubkey" yes "$(grep -q 'SESSION_ARTIFACT_PUBKEY: \${{ secrets.SESSION_ARTIFACT_PUBKEY }}' "$WFF" && echo yes || echo no)"
-check "share: announcer never echoes a raw URL"    yes "$(grep -q 'printf.*\$url.*\$url' "$SCRIPT_DIR/live-share-announce.sh" && echo no || echo yes)"
-check "share: announcer stays notice-only"         yes "$(grep -q 'GITHUB_STEP_SUMMARY' "$SCRIPT_DIR/live-share-announce.sh" && echo no || echo yes)"
-check "share: announcer encrypts with the pubkey"  yes "$(grep -q 'pkeyutl -encrypt' "$SCRIPT_DIR/live-share-announce.sh" && grep -q 'SESSION_ARTIFACT_PUBKEY' "$SCRIPT_DIR/live-share-announce.sh" && echo yes || echo no)"
-
-  # ---- per-agent models + plugins + config lifecycle (bot-setup contract) ----
-  check "models: $wf passes its agent-key"         yes "$(grep -q "agent-key: $AGENT_KEY" "$WFF" && echo yes || echo no)"
-  check "models: $wf passes AGENT_MODELS_JSON"     yes "$(grep -q 'agent-models-json: \${{ vars.AGENT_MODELS_JSON }}' "$WFF" && echo yes || echo no)"
-  check "packs: $wf wires CONTENT_PACKS"            yes "$(grep -q 'content-packs: \${{ vars.CONTENT_PACKS }}' "$WFF" && echo yes || echo no)"
-  check "packs: $wf wires the pack token"           yes "$(grep -q 'content-pack-token: \${{ secrets.CONTENT_PACK_TOKEN }}' "$WFF" && echo yes || echo no)"
-  check "packs: $wf wires the private pack secret"      yes "$(grep -q 'private-content-packs: \${{ secrets.CONTENT_PACKS_PRIVATE }}' "$WFF" && echo yes || echo no)"
-  check "packs: $wf carries no retired plugin var"  no  "$(grep -q 'OPENCODE_PLUGINS_JSON' "$WFF" && echo yes || echo no)"
-  # Config lifecycle: opencode reads config+plugins once at boot; the
-  # boot-sentinel waiter + post-run cleanup guarantee the sensitive files
-  # do not survive the run.
-  # The waiter logic lives in the shared trusted artifact
-  # (opencode-cleanup.sh); workflows must background it and copy it to /tmp.
-  check "lifecycle: $wf has boot-sentinel waiter"  yes "$(grep -q 'bash /tmp/opencode-cleanup.sh waiter' "$WFF" && grep -q 'cp .github/scripts/opencode-cleanup.sh /tmp/opencode-cleanup.sh' "$WFF" && echo yes || echo no)"
-  check "lifecycle: $wf post-run cleanup step"     yes "$(grep -q 'Post-run cleanup and usage stats' "$WFF" && echo yes || echo no)"
-  check "lifecycle: $wf cleanup is always()"       yes "$(grep -A5 'Post-run cleanup and usage stats' "$WFF" | grep -q 'if: always()' && echo yes || echo no)"
-  # Bare stats only: --models would EXPOSE model names; --days is pointless
-  # on a fresh runner (history = this run).
-  check "stats: $wf runs bare stats (no --models)" no  "$(grep -q 'stats --models' "$WFF" && echo yes || echo no)"
-  check "stats: $wf runs bare stats (no --days)"   no  "$(grep -q 'stats --days' "$WFF" && echo yes || echo no)"
-  # Pause gate: the agent's brain skips visibly; rails (stub/gate) stay on.
-  check "pause: $wf job gated on AGENT_PAUSED"     yes "$(grep -q "vars.AGENT_PAUSED != 'true'" "$WFF" && echo yes || echo no)"
-  # ---- OpenShare live-sharing + passive-artifact contract ----
-  check "openshare: $wf passes config secret"      yes "$(grep -q 'openshare-config-json: \${{ secrets.OPENSHARE_CONFIG_JSON }}' "$WFF" && echo yes || echo no)"
-  check "openshare: $wf session urlFile env"       yes "$(grep -q 'OPENSHARE_URL_FILE: \${{ runner.temp }}/openshare-urls.txt' "$WFF" && echo yes || echo no)"
-  check "openshare: $wf session spool env"         yes "$(grep -q 'OPENSHARE_SPOOL_DIR: \${{ runner.temp }}/openshare-spool' "$WFF" && echo yes || echo no)"
-  check "openshare: $wf copies exporter to /tmp"   yes "$(grep -q 'cp .github/scripts/export-session.py /tmp/export-session.py' "$WFF" && echo yes || echo no)"
-  check "openshare: $wf passive export step"       yes "$(grep -q 'Passive session export (encrypted artifact)' "$WFF" && echo yes || echo no)"
-  check "openshare: $wf passive runs always()"     yes "$(grep -A6 'Passive session export' "$WFF" | grep -q 'if: always()' && echo yes || echo no)"
-  check "openshare: $wf passive toggle respected"  yes "$(grep -q "OPENSHARE_PASSIVE != 'false'" "$WFF" && echo yes || echo no)"
-  check "openshare: $wf passive uses --url-file"   yes "$(grep -A20 'Passive session export' "$WFF" | grep -q -- '--url-file' && ! grep -A20 'Passive session export' "$WFF" | grep -q -- '--live-url' && echo yes || echo no)"
-  check "openshare: $wf passive passes bundle env" yes "$(grep -q 'OPENSHARE_BUNDLE_URL: \${{ vars.OPENSHARE_BUNDLE_URL' "$WFF" && echo yes || echo no)"
-  check "openshare: $wf passive passes cfg secret" yes "$(grep -q 'OPENSHARE_CONFIG: \${{ secrets.OPENSHARE_CONFIG_JSON }}' "$WFF" && echo yes || echo no)"
-  check "openshare: $wf bundle-url input wired"    yes "$(grep -q 'openshare-bundle-url: \${{ vars.OPENSHARE_BUNDLE_URL' "$WFF" && echo yes || echo no)"
-  check "openshare: $wf passive never fails run"   yes "$(grep -A6 'Passive session export' "$WFF" | grep -q 'continue-on-error: true' && echo yes || echo no)"
-  check "openshare: $wf artifact upload wired"     yes "$(grep -q 'name: session-\${{ github.run_id }}.enc' "$WFF" && grep -q 'if-no-files-found: ignore' "$WFF" && echo yes || echo no)"
-done
-
-# ---- OpenShare bot-setup contract (fetch + adjacent config + masks) -------
-ACT="$SCRIPT_DIR/../actions/bot-setup/action.yml"
-check "openshare: action declares input"             yes "$(grep -q '  openshare-config-json:' "$ACT" && echo yes || echo no)"
-check "openshare: bundle-url input declared"          yes "$(grep -q '  openshare-bundle-url:' "$ACT" && echo yes || echo no)"
-check "openshare: master fetch stays the default"      yes "$(grep -q 'OPENSHARE_BUNDLE_URL:-https://raw.githubusercontent.com/Mirrowel/OpenShare/master' "$ACT" && echo yes || echo no)"
-check "openshare: env auth belt removed"               yes "$(sed -n '/Prepare OpenShare plugin/,/plugin registered/p' "$ACT" | grep -q 'OPENSHARE_AUTH_LOGIN' && echo no || echo yes)"
-check "openshare: fetch failure degrades (warning)"  yes "$(grep -B2 -A2 'bundle fetch failed' "$ACT" | grep -q '::warning' && echo yes || echo no)"
-check "openshare: config written adjacent to plugin" yes "$(sed -n '/Prepare OpenShare plugin/,/plugin registered/p' "$ACT" | grep -q '\$PLUGINS_DIR/openshare.config.json' && echo yes || echo no)"
-check "openshare: credential leaves add-masked"      yes "$(sed -n '/Prepare OpenShare plugin/,/plugin registered/p' "$ACT" | grep -q '::add-mask' && echo yes || echo no)"
-check "openshare: plugin registered idempotently"    yes "$(sed -n '/Prepare OpenShare plugin/,/plugin registered/p' "$ACT" | grep -q 'index(\$p)' && echo yes || echo no)"
-# raw.githubusercontent.com answers 429 to hosted-runner addresses in windows
-# that outlast a quick retry loop (a run lost its live share to four attempts
-# inside seven seconds). The download runs in the background, spreads its
-# retries over a minute, and the staging step collects it right before the
-# report boot without ever failing the run.
-check "openshare: download retries spread over a minute, in the background" yes "$(sdk_step 'Prepare OpenShare plugin' | grep -q 'nohup setsid' && [ "$(sdk_step 'Prepare OpenShare plugin' | grep -c 'for i in 1 2 3 4 5 6 7')" = 1 ] && echo yes || echo no)"
-check "openshare: staging waits for the download marker"            yes "$(sdk_step 'Stage OpenShare plugin' | grep -q 'openshare-bundle.done' && echo yes || echo no)"
-check "openshare: a failed download never fails the run"             yes "$(sdk_step 'Stage OpenShare plugin' | grep -q 'bundle fetch failed' && [ "$(sdk_step 'Stage OpenShare plugin' | grep -c 'exit 0')" -ge 3 ] && echo yes || echo no)"
-check "openshare: staging sits after the SDK restore, before the report" yes "$(awk '/name: Stage OpenShare plugin/{s=NR} /name: Restore the plugin SDK/{r=NR} /name: Wait for pack extensions and report/{w=NR} END{print (r && s && w && r < s && s < w) ? "yes" : "no"}' "$ACT")"
-
-# ---- OpenShare export-session v2 contract (behavioral + structural) -------
-# The passive artifact must emit OpenShare contract v2 (content-embedded
-# messages, NO part items - the v2 viewer ignores parts) and must select
-# the newest ROOT session (a subagent child finishing last must never
-# become the export root).
-OSH_PROBE_OUT="$(osh_passive_probe "$SCRIPT_DIR/export-session.py" 2>&1)" || true
-check "openshare: exporter passive contract (probe)"   yes "$(printf '%s' "$OSH_PROBE_OUT" | grep -q '^ok$' && echo yes || echo no)"
-check "openshare: exporter picks newest ROOT session"  yes "$(grep -q 'WHERE parent_id IS NULL' "$SCRIPT_DIR/export-session.py" && echo yes || echo no)"
-check "openshare: exporter online tool fetch (ref)"    yes "$(grep -q 'TOOLS_ONLINE' "$SCRIPT_DIR/export-session.py" && grep -q 'osh-snapshot.mjs' "$SCRIPT_DIR/export-session.py" && echo yes || echo no)"
-check "openshare: exporter offline tool fetch (ref)"   yes "$(grep -q 'TOOLS_OFFLINE' "$SCRIPT_DIR/export-session.py" && grep -q 'osh-snapshot-local.mjs' "$SCRIPT_DIR/export-session.py" && grep -q 'osh-session.mjs' "$SCRIPT_DIR/export-session.py" && echo yes || echo no)"
-check "openshare: exporter dist from release asset"    yes "$(grep -q 'viewer-dist-' "$SCRIPT_DIR/export-session.py" && grep -q 'releases?per_page' "$SCRIPT_DIR/export-session.py" && echo yes || echo no)"
-check "openshare: exporter gate warning wired"         yes "$(grep -q '::warning::' "$SCRIPT_DIR/export-session.py" && grep -q 'NOT login-gated' "$SCRIPT_DIR/export-session.py" && echo yes || echo no)"
-check "openshare: exporter snapshot degrade note"      yes "$(grep -q 'raw exports intact' "$SCRIPT_DIR/export-session.py" && echo yes || echo no)"
-# A failed export must leave the reason where the summary step reads it
-# (the silent-butchered-summary class, live-caught on the proxy run).
-OSH_ERRDIR="$(mktemp -d)"
-OSH_PYBIN=""
-for cand in python3 python; do "$cand" -c 'import sys' >/dev/null 2>&1 && { OSH_PYBIN="$cand"; break; }; done
-if [ -n "$OSH_PYBIN" ]; then
-  ( unset SESSION_ARTIFACT_PUBKEY; RUNNER_TEMP="$OSH_ERRDIR" "$OSH_PYBIN" "$SCRIPT_DIR/export-session.py" --out-dir "$OSH_ERRDIR" --run-id 1 --repo t/r >/dev/null 2>&1 ) || true
-  check "openshare: exporter records failure reason"   yes "$(grep -q 'SESSION_ARTIFACT_PUBKEY' "$OSH_ERRDIR/session-export-error.txt" 2>/dev/null && echo yes || echo no)"
-fi
-rm -rf "$OSH_ERRDIR"
-if [ -f "$SCRIPT_DIR/../../decrypt_share_link.py" ]; then
-  # the decrypt tool is agent-repo-only (consuming repos skip these pins)
-  check "openshare: decrypt tool writes file:// library" yes "$(grep -q 'snapshot.html' "$SCRIPT_DIR/../../decrypt_share_link.py" && echo yes || echo no)"
-  check "openshare: decrypt tool serve is gone"         yes "$( ! grep -q 'ensure_local_server' "$SCRIPT_DIR/../../decrypt_share_link.py" && echo yes || echo no)"
-fi
-
-# ---- share-filter credential redaction (behavioral, live shapes) ----------
-# The 2026-09-15 incident class: credential-shaped content in tool output
-# riding public logs/shares. Shape rules must redact the GitHub token family,
-# provider key prefixes, and JSON key/value credential pairs, while leaving
-# prose and short values untouched.
-SF_TEST_OUT=$(mktemp)
-printf '%s\n' \
-  'remote: https://x-access-token:ghp_ABKvrGKye04I56xSuL3n1czBAEIho50@github.com/x' \
-  '"apiKey": "cr_abcdefghijklmnopqrstuvwxyz0123456789"' \
-  '"key": "cr_abcdefghijklmnopqrstuvwxyz0123"' \
-  '  "refresh": "verylongrefreshtokenvalue1234567890"' \
-  '  "apiKey": "zaikey.value12345678"' \
-  'the token" concept in prose stays' \
-  '  "key": "short"' \
-  | SESSION_ARTIFACT_PUBKEY="" bash "$SCRIPT_DIR/share-filter.sh" > "$SF_TEST_OUT" 2>/dev/null || true
-SF_BODY=$(grep -v '^::add-mask' "$SF_TEST_OUT")
-check "redact: ghp/x-access-token redacted"    yes "$(printf '%s' "$SF_BODY" | grep -q 'ghp_ABKvrGK' && echo no || echo yes)"
-check "redact: cr_ provider key pair redacted" yes "$(printf '%s' "$SF_BODY" | grep -q 'cr_abcdefghij' && echo no || echo yes)"
-check "redact: auth refresh pair redacted"     yes "$(printf '%s' "$SF_BODY" | grep -q 'verylongrefresh' && echo no || echo yes)"
-check "redact: dotted apiKey pair redacted"    yes "$(printf '%s' "$SF_BODY" | grep -q 'zaikey.value' && echo no || echo yes)"
-check "redact: [REDACTED] markers present"     yes "$(printf '%s' "$SF_BODY" | grep -q '\[REDACTED\]' && echo yes || echo no)"
-check "redact: prose passes through"           yes "$(printf '%s' "$SF_BODY" | grep -q 'concept in prose stays' && echo yes || echo no)"
-check "redact: short values untouched"         yes "$(printf '%s' "$SF_BODY" | grep -qF '"key": "short"' && echo yes || echo no)"
-rm -f "$SF_TEST_OUT"
-
-fi
+if [ "$SECTION_ACTIVE" = 1 ]; then sec_02_share_link_filter_contract_drift_tripwir; fi
 section_end
 fi
 
 # ---- pause coverage: rails stay on while the brain is off --------------------
 SECTION_NAME='pause coverage: rails stay on while the brain is off'
-if [ "$PARALLEL" = 1 ]; then
-  ( _P0=$PASS; _F0=$FAIL; section_begin "$SECTION_NAME"; if [ "$SECTION_ACTIVE" = 1 ]; then
+sec_03_pause_coverage_rails_stay_on_while_the_b() {
 # The stub (pr-review-trigger) must NOT pause: it owns the pending compliance
 # status that keeps merges blocked. It must suppress only the dispatch, with
 # a visible notice. The compliance-gate must not pause either.
@@ -1540,21 +1390,15 @@ check "pause: stub has NO job-level pause gate"    no  "$(sed -n '/^jobs:/,$p' "
 check "pause: stub suppresses dispatch when paused" yes "$(grep -q 'AGENT_PAUSED: \${{ vars.AGENT_PAUSED }}' "$STUB" && grep -q 'AGENT_PAUSED" = "true' "$STUB" && echo yes || echo no)"
 check "pause: gate has NO pause gate"              no  "$(grep -q 'AGENT_PAUSED' "$GATE" && echo yes || echo no)"
 
-  fi
+}
+if [ "$PARALLEL" = 1 ]; then
+  ( _P0=$PASS; _F0=$FAIL; section_begin "$SECTION_NAME"; if [ "$SECTION_ACTIVE" = 1 ]; then sec_03_pause_coverage_rails_stay_on_while_the_b; fi
   echo "$((PASS - _P0)) $((FAIL - _F0))" > "$WORK/.pl-$SECTIONS_N.cnt"
   ) >> "$WORK/.pl-$SECTIONS_N.log" 2>&1 &
   SECTIONS_N=$((SECTIONS_N + 1))
 else
 section_begin "$SECTION_NAME"
-if [ "$SECTION_ACTIVE" = 1 ]; then
-# The stub (pr-review-trigger) must NOT pause: it owns the pending compliance
-# status that keeps merges blocked. It must suppress only the dispatch, with
-# a visible notice. The compliance-gate must not pause either.
-check "pause: stub has NO job-level pause gate"    no  "$(sed -n '/^jobs:/,$p' "$STUB" | grep -B2 'runs-on' | grep -q 'AGENT_PAUSED' && echo yes || echo no)"
-check "pause: stub suppresses dispatch when paused" yes "$(grep -q 'AGENT_PAUSED: \${{ vars.AGENT_PAUSED }}' "$STUB" && grep -q 'AGENT_PAUSED" = "true' "$STUB" && echo yes || echo no)"
-check "pause: gate has NO pause gate"              no  "$(grep -q 'AGENT_PAUSED' "$GATE" && echo yes || echo no)"
-
-fi
+if [ "$SECTION_ACTIVE" = 1 ]; then sec_03_pause_coverage_rails_stay_on_while_the_b; fi
 section_end
 fi
 
@@ -1634,8 +1478,8 @@ PYEOF
 
 # ---- bot-setup: mask sweep + plugins materialization + drift scope -----------
 SECTION_NAME='bot-setup: mask sweep + plugins materialization + drift scope'
-if [ "$PARALLEL" = 1 ]; then
-  ( _P0=$PASS; _F0=$FAIL; section_begin "$SECTION_NAME"; if [ "$SECTION_ACTIVE" = 1 ]; then
+sec_04_bot_setup_mask_sweep_plugins_materializa() {
+ROW_MODE=1
 check "setup: mask sweep registers add-mask"       yes "$(grep -q '::add-mask::' "$ACTION" && echo yes || echo no)"
 check "setup: mask sweep walks credential keys"    yes "$(grep -q 'api\[_-\]?key|key|token|secret|password|authorization|cookie' "$ACTION" && echo yes || echo no)"
 # The URL rule must catch PREFIXED credential params (?tavilyApiKey=...):
@@ -1678,82 +1522,40 @@ check "example: plugin denies in bash tail"        yes "$(grep -q '\*~/.mirrobot
 check "example: plugin denies in read block"       yes "$(grep -q '~/.mirrobot-plugins/\*' "$EXAMPLE" && echo yes || echo no)"
 check "repo: no closedrouter references"           no  "$(grep -rqi closedrouter "$SCRIPT_DIR/../../.github/" --exclude=scrub-fixtures.sh && echo yes || echo no)"
 
-  fi
+flush_rows "bot-setup: mask sweep + plugins materialization + drift scope: 33 assertions folded, all must hold"
+}
+if [ "$PARALLEL" = 1 ]; then
+  ( _P0=$PASS; _F0=$FAIL; section_begin "$SECTION_NAME"; if [ "$SECTION_ACTIVE" = 1 ]; then sec_04_bot_setup_mask_sweep_plugins_materializa; fi
   echo "$((PASS - _P0)) $((FAIL - _F0))" > "$WORK/.pl-$SECTIONS_N.cnt"
   ) >> "$WORK/.pl-$SECTIONS_N.log" 2>&1 &
   SECTIONS_N=$((SECTIONS_N + 1))
 else
 section_begin "$SECTION_NAME"
-if [ "$SECTION_ACTIVE" = 1 ]; then
-check "setup: mask sweep registers add-mask"       yes "$(grep -q '::add-mask::' "$ACTION" && echo yes || echo no)"
-check "setup: mask sweep walks credential keys"    yes "$(grep -q 'api\[_-\]?key|key|token|secret|password|authorization|cookie' "$ACTION" && echo yes || echo no)"
-# The URL rule must catch PREFIXED credential params (?tavilyApiKey=...):
-# a leading-anchor alternation misses them (live-caught in local test).
-check "setup: mask URL rule catches prefixed params" yes "$(grep -q '\[?&\].\*(api\[_-\]?key|token|secret|password)=' "$ACTION" && echo yes || echo no)"
-check "setup: mask skips sub-8-char values"        yes "$(grep -q '\${#v}' "$ACTION" && grep -q '\-ge 8' "$ACTION" && echo yes || echo no)"
-check "setup: openshare stages under its own dir"  yes "$(grep -q 'PLUGINS_DIR="\$HOME/.mirrobot-plugins"' "$ACTION" && echo yes || echo no)"
-check "packs: installer refuses path traversal"    yes "$(grep -q 'archive holds a path traversal' "$PACKS" && echo yes || echo no)"
-check "packs: installer refuses links and absolute paths" yes "$(grep -q 'archive holds a link' "$PACKS" && grep -q 'archive holds an absolute path' "$PACKS" && echo yes || echo no)"
-check "packs: installer caps extraction"           yes "$(grep -q '^MAX_FILES = ' "$PACKS" && grep -q '^MAX_BYTES = ' "$PACKS" && echo yes || echo no)"
-check "packs: installer never writes a permission"  yes "$(grep -q 'a pack cannot change permissions' "$PACKS" && echo yes || echo no)"
-check "packs: upstream skills verified by tree SHA" yes "$(grep -q 'skillFolderHash' "$PACKS" && grep -q 'the extracted skill folder is incomplete' "$PACKS" && echo yes || echo no)"
-check "packs: config fragments drop permission at any depth" yes "$(grep -q '^def strip_permissions' "$PACKS" && echo yes || echo no)"
-check "packs: extension errors relay as warnings" yes "$(grep -q "its errors relay as warnings" "$PACKS" && echo yes || echo no)"
-check "packs: link fetch sends a same-origin referer and caps the download" yes "$(grep -q 'directives = \[("referer"' "$PACKS" && grep -q '"--max-filesize", str(MAX_BYTES)' "$PACKS" && echo yes || echo no)"
-check "packs: the wait step cannot fail the run" yes "$(grep -q 'the wait step only reports; it must never end the run' "$PACKS" && echo yes || echo no)"
-check "setup: lanes grant actions: write for the SDK cache" yes "$(all=yes; for w in issue-comment bot-reply bot-reply-guest compliance-check pr-review; do grep -q 'actions: write' "$SCRIPT_DIR/../workflows/$w.yml" || all=no; done; echo $all)"
-check "openshare: export streams opencode output to a file" yes "$(grep -q 'stdout=fh' "$SCRIPT_DIR/../scripts/export-session.py" && echo yes || echo no)"
-check "setup: private pack links arrive through a secret input" yes "$(grep -q '^  private-content-packs:' "$ACTION" && grep -q 'PRIVATE_CONTENT_PACKS: \${{ inputs.private-content-packs }}' "$ACTION" && grep -q 'PRIVATE_CONTENT_PACKS' "$PACKS" && echo yes || echo no)"
-check "setup: no masking helper survives (the runner echoes action inputs too)" no "$(test -e "$SCRIPT_DIR/../actions/mask-values" && echo yes || echo no)"
-packs_exclude_checks
-# Drift check is PERMISSION-ONLY: the example is a full-config template, so
-# comparing against the whole file would false-warn on every repo whose
-# config lacks the example's providers/mcp/plugin shape.
-check "setup: drift check runs the effective-verdict script" yes "$(grep -q 'permission-drift.py' "$ACTION" && echo yes || echo no)"
-check "setup: drift warning carries no rule specifics" yes "$(grep 'OPENCODE_CONFIG_JSON permission block is missing' "$ACTION" | grep -qE 'to_entries|\.permission\.' && echo no || echo yes)"
-# The example must look like a full config, carry the GENERIC plugin entry,
-# and never name a real router/provider anywhere in the repo.
-check "example: full-config shape (has \$schema)"  yes "$(grep -q '"\$schema"' "$EXAMPLE" && echo yes || echo no)"
-check "example: plugin array carries no runner path" yes "$(jq -e '(.plugin // []) | length == 0' "$EXAMPLE" >/dev/null && echo yes || echo no)"
-check "packs: fetch precedes config, install follows it" yes "$(grep -n 'name: Fetch content packs\|name: Generate OpenCode Configuration\|name: Install content packs and mask' "$ACTION" | cut -d: -f1 | tr '\n' ' ' | awk '{print ($1 < $2 && $2 < $3) ? "yes" : "no"}')"
-check "packs: extension step carries no env block"  yes "$(awk '/name: Start pack extensions/{f=1; next} f && /- name:/{exit} f && /env:/{print "no"} END{print "yes"}' "$ACTION" | head -n 1)"
-check "packs: wait step sits after the opencode install" yes "$(awk '/name: Wait for the opencode install/{a=NR} /name: Wait for pack extensions and report/{b=NR} END{print (a && b && a < b) ? "yes" : "no"}' "$ACTION")"
-check "packs: opencode install runs in the background with pipefail and a completion marker" yes "$(sdk_step 'Start the opencode install in the background' | grep -q 'set -o pipefail' && sdk_step 'Start the opencode install in the background' | grep -q 'opencode-install.done' && echo yes || echo no)"
-check "packs: a failed opencode installer fails the run" yes "$(sdk_step 'Wait for the opencode install' | grep -q '::error::' && sdk_step 'Wait for the opencode install' | grep -q 'exit 1' && echo yes || echo no)"
-check "packs: action carries no retired plugin input" no "$(grep -q 'plugins-json' "$ACTION" && echo yes || echo no)"
-check "packs: bootstrap seeds no plugin variable"    no "$(grep -q 'OPENCODE_PLUGINS_JSON' "$BOOT" && echo yes || echo no)"
-check "packs: bootstrap shows CONTENT_PACKS only as an example" yes "$(grep -q '# gh variable set CONTENT_PACKS' "$BOOT" && ! grep -q '^ *gh variable set CONTENT_PACKS' "$BOOT" && echo yes || echo no)"
-check "example: plugin denies in bash tail"        yes "$(grep -q '\*~/.mirrobot-plugins\*' "$EXAMPLE" && echo yes || echo no)"
-check "example: plugin denies in read block"       yes "$(grep -q '~/.mirrobot-plugins/\*' "$EXAMPLE" && echo yes || echo no)"
-check "repo: no closedrouter references"           no  "$(grep -rqi closedrouter "$SCRIPT_DIR/../../.github/" --exclude=scrub-fixtures.sh && echo yes || echo no)"
-
-fi
+if [ "$SECTION_ACTIVE" = 1 ]; then sec_04_bot_setup_mask_sweep_plugins_materializa; fi
 section_end
 fi
 
 # ---- share-filter boot sentinel ------------------------------------------------
 SECTION_NAME='share-filter boot sentinel'
-if [ "$PARALLEL" = 1 ]; then
-  ( _P0=$PASS; _F0=$FAIL; section_begin "$SECTION_NAME"; if [ "$SECTION_ACTIVE" = 1 ]; then
+sec_05_share_filter_boot_sentinel() {
 check "filter: boot sentinel touched on first line" yes "$(grep -q 'printf \"\" > boot_out' "$FILTER" && echo yes || echo no)"
 
-  fi
+}
+if [ "$PARALLEL" = 1 ]; then
+  ( _P0=$PASS; _F0=$FAIL; section_begin "$SECTION_NAME"; if [ "$SECTION_ACTIVE" = 1 ]; then sec_05_share_filter_boot_sentinel; fi
   echo "$((PASS - _P0)) $((FAIL - _F0))" > "$WORK/.pl-$SECTIONS_N.cnt"
   ) >> "$WORK/.pl-$SECTIONS_N.log" 2>&1 &
   SECTIONS_N=$((SECTIONS_N + 1))
 else
 section_begin "$SECTION_NAME"
-if [ "$SECTION_ACTIVE" = 1 ]; then
-check "filter: boot sentinel touched on first line" yes "$(grep -q 'printf \"\" > boot_out' "$FILTER" && echo yes || echo no)"
-
-fi
+if [ "$SECTION_ACTIVE" = 1 ]; then sec_05_share_filter_boot_sentinel; fi
 section_end
 fi
 
 # ---- bootstrap: dispatch-only, sole actions:write, state-silent ---------------
 SECTION_NAME='bootstrap: dispatch-only, sole actions:write, state-silent'
-if [ "$PARALLEL" = 1 ]; then
-  ( _P0=$PASS; _F0=$FAIL; section_begin "$SECTION_NAME"; if [ "$SECTION_ACTIVE" = 1 ]; then
+sec_06_bootstrap_dispatch_only_sole_actions_wri() {
+ROW_MODE=1
 check "bootstrap: workflow_dispatch only"          yes "$(grep -A2 '^on:' "$BOOT" | grep -q 'workflow_dispatch' && ! grep -q 'schedule:' "$BOOT" && echo yes || echo no)"
 # GITHUB_TOKEN cannot reach the variables API at all (live-verified 403
 # class) - the workflow must hold NO grant (permissions: {}) and seed via
@@ -1775,35 +1577,16 @@ check "bootstrap: static checklist in summary"     yes "$(grep -q '## Agent Boot
 OTHERS_WITH_WRITE=$(grep -l 'actions: write' "$SCRIPT_DIR/../workflows/"*.yml | grep -v agent-bootstrap | grep -v pr-review-trigger || true)
 check "bootstrap: sole actions:write holder (stub excepted for dispatch)" no  "$([ -z "$OTHERS_WITH_WRITE" ] && echo yes || echo no)"
 
-  fi
+flush_rows "bootstrap: dispatch-only, sole actions:write, state-silent: 11 assertions folded, all must hold"
+}
+if [ "$PARALLEL" = 1 ]; then
+  ( _P0=$PASS; _F0=$FAIL; section_begin "$SECTION_NAME"; if [ "$SECTION_ACTIVE" = 1 ]; then sec_06_bootstrap_dispatch_only_sole_actions_wri; fi
   echo "$((PASS - _P0)) $((FAIL - _F0))" > "$WORK/.pl-$SECTIONS_N.cnt"
   ) >> "$WORK/.pl-$SECTIONS_N.log" 2>&1 &
   SECTIONS_N=$((SECTIONS_N + 1))
 else
 section_begin "$SECTION_NAME"
-if [ "$SECTION_ACTIVE" = 1 ]; then
-check "bootstrap: workflow_dispatch only"          yes "$(grep -A2 '^on:' "$BOOT" | grep -q 'workflow_dispatch' && ! grep -q 'schedule:' "$BOOT" && echo yes || echo no)"
-# GITHUB_TOKEN cannot reach the variables API at all (live-verified 403
-# class) - the workflow must hold NO grant (permissions: {}) and seed via
-# the bot identity tokens; with none it degrades to manual instructions.
-check "bootstrap: no GITHUB_TOKEN grant (variables need user tokens)" no  "$(grep -A2 '^permissions:' "$BOOT" | grep -q 'actions: write' && echo yes || echo no)"
-check "bootstrap: resolves bot identity token"        yes "$(grep -q 'mode=account' "$BOOT" && grep -q 'mode=app' "$BOOT" && grep -q 'create-github-app-token' "$BOOT" && echo yes || echo no)"
-check "bootstrap: manual fallback when tokenless"     yes "$(grep -q 'mode=manual' "$BOOT" && grep -q 'gh variable set' "$BOOT" && echo yes || echo no)"
-check "bootstrap: seeds AGENT_PAUSED default"      yes "$(grep -q '\[AGENT_PAUSED\]="false"' "$BOOT" && echo yes || echo no)"
-# GitHub variables reject empty values (live-verified 422) - empty-default
-# variables must NOT be seeded (absence is the empty state for consumers).
-check "bootstrap: no empty-value seeds (422 trap)"  no  "$(grep -q '\]="\""' "$BOOT" && echo yes || echo no)"
-check "bootstrap: models template prefilled"       yes "$(grep -q '{\"pr-review\":{\"model\":\"\",\"fast\":\"\"}' "$BOOT" && echo yes || echo no)"
-check "bootstrap: exists-check never overwrites"   yes "$(grep -q 'actions/variables/\$name' "$BOOT" && grep -q 'continue' "$BOOT" && echo yes || echo no)"
-# State-silence: no per-variable outcome lines anywhere in the seed step.
-check "bootstrap: no per-variable outcome logs"    no  "$(grep -E 'echo .*(created|already exists|skipping)' "$BOOT" | grep -v 'Bootstrap complete' | grep -q . && echo yes || echo no)"
-check "bootstrap: static checklist in summary"     yes "$(grep -q '## Agent Bootstrap' "$BOOT" && echo yes || echo no)"
-# Bootstrap is the ONLY workflow holding actions:write (least privilege
-# concentration: one dispatch-only surface for variable creation).
-OTHERS_WITH_WRITE=$(grep -l 'actions: write' "$SCRIPT_DIR/../workflows/"*.yml | grep -v agent-bootstrap | grep -v pr-review-trigger || true)
-check "bootstrap: sole actions:write holder (stub excepted for dispatch)" no  "$([ -z "$OTHERS_WITH_WRITE" ] && echo yes || echo no)"
-
-fi
+if [ "$SECTION_ACTIVE" = 1 ]; then sec_06_bootstrap_dispatch_only_sole_actions_wri; fi
 section_end
 fi
 
@@ -1821,8 +1604,7 @@ section_end
 
 # ---- roster transforms -----------------------------------------------------
 SECTION_NAME='roster transforms'
-if [ "$PARALLEL" = 1 ]; then
-  ( _P0=$PASS; _F0=$FAIL; section_begin "$SECTION_NAME"; if [ "$SECTION_ACTIVE" = 1 ]; then
+sec_07_roster_transforms() {
 pages='[{"login":"Mirrowel"},{"login":"contributor1"}]
 [{"login":"contributor2"}]'
 got=$(printf '%s\n' "$pages" | jq -sr --arg extra "Trusted-Ghost; contributor1 , ,x" \
@@ -1832,30 +1614,21 @@ got2=$(printf '[{"login":"Mirrowel"}]\n' | jq -sr --arg extra "" \
   '[.[][].login] + ($extra | split("[,; \t\n]+"; null) | map(select(length > 0))) | map(ascii_downcase) | sort | unique | join(", ")')
 check "roster: empty extras" "mirrowel" "$got2"
 
-  fi
+}
+if [ "$PARALLEL" = 1 ]; then
+  ( _P0=$PASS; _F0=$FAIL; section_begin "$SECTION_NAME"; if [ "$SECTION_ACTIVE" = 1 ]; then sec_07_roster_transforms; fi
   echo "$((PASS - _P0)) $((FAIL - _F0))" > "$WORK/.pl-$SECTIONS_N.cnt"
   ) >> "$WORK/.pl-$SECTIONS_N.log" 2>&1 &
   SECTIONS_N=$((SECTIONS_N + 1))
 else
 section_begin "$SECTION_NAME"
-if [ "$SECTION_ACTIVE" = 1 ]; then
-pages='[{"login":"Mirrowel"},{"login":"contributor1"}]
-[{"login":"contributor2"}]'
-got=$(printf '%s\n' "$pages" | jq -sr --arg extra "Trusted-Ghost; contributor1 , ,x" \
-  '[.[][].login] + ($extra | split("[,; \t\n]+"; null) | map(select(length > 0))) | map(ascii_downcase) | sort | unique | join(", ")')
-check "roster: union + semicolon + downcase-dedupe + empty-skip" "contributor1, contributor2, mirrowel, trusted-ghost, x" "$got"
-got2=$(printf '[{"login":"Mirrowel"}]\n' | jq -sr --arg extra "" \
-  '[.[][].login] + ($extra | split("[,; \t\n]+"; null) | map(select(length > 0))) | map(ascii_downcase) | sort | unique | join(", ")')
-check "roster: empty extras" "mirrowel" "$got2"
-
-fi
+if [ "$SECTION_ACTIVE" = 1 ]; then sec_07_roster_transforms; fi
 section_end
 fi
 
 # ---- requester-context trusted-user compare (case-insensitive parity) -----
 SECTION_NAME='requester-context trusted-user compare (case-insensitive parity)'
-if [ "$PARALLEL" = 1 ]; then
-  ( _P0=$PASS; _F0=$FAIL; section_begin "$SECTION_NAME"; if [ "$SECTION_ACTIVE" = 1 ]; then
+sec_08_requester_context_trusted_user_compare_c() {
 rc_match() { # login trusted_list -> 1 if listed (replicates action.yml loop)
   local login="$1" list="$2" trusted=0 login_lc cand_lc cand
   login_lc=$(printf '%s' "$login" | tr '[:upper:]' '[:lower:]')
@@ -1871,36 +1644,21 @@ check "requester-context: exact entry matches"              1 "$(rc_match octoca
 check "requester-context: different user does not match"    0 "$(rc_match octocat 'someoneelse')"
 check "requester-context: semicolon-separated matches"      1 "$(rc_match octocat 'a; OCTOCAT')"
 
-  fi
+}
+if [ "$PARALLEL" = 1 ]; then
+  ( _P0=$PASS; _F0=$FAIL; section_begin "$SECTION_NAME"; if [ "$SECTION_ACTIVE" = 1 ]; then sec_08_requester_context_trusted_user_compare_c; fi
   echo "$((PASS - _P0)) $((FAIL - _F0))" > "$WORK/.pl-$SECTIONS_N.cnt"
   ) >> "$WORK/.pl-$SECTIONS_N.log" 2>&1 &
   SECTIONS_N=$((SECTIONS_N + 1))
 else
 section_begin "$SECTION_NAME"
-if [ "$SECTION_ACTIVE" = 1 ]; then
-rc_match() { # login trusted_list -> 1 if listed (replicates action.yml loop)
-  local login="$1" list="$2" trusted=0 login_lc cand_lc cand
-  login_lc=$(printf '%s' "$login" | tr '[:upper:]' '[:lower:]')
-  for cand in $(printf '%s' "$list" | tr ',;' '  '); do
-    [ -n "$cand" ] || continue
-    cand_lc=$(printf '%s' "$cand" | tr '[:upper:]' '[:lower:]')
-    [ "$cand_lc" = "$login_lc" ] && trusted=1
-  done
-  echo "$trusted"
-}
-check "requester-context: non-canonical case entry matches" 1 "$(rc_match SomeUser 'other, SOMEUSER, x')"
-check "requester-context: exact entry matches"              1 "$(rc_match octocat 'octocat')"
-check "requester-context: different user does not match"    0 "$(rc_match octocat 'someoneelse')"
-check "requester-context: semicolon-separated matches"      1 "$(rc_match octocat 'a; OCTOCAT')"
-
-fi
+if [ "$SECTION_ACTIVE" = 1 ]; then sec_08_requester_context_trusted_user_compare_c; fi
 section_end
 fi
 
 # ---- permission pattern matrix (fnmatch semantics, as opencode uses) -------
 SECTION_NAME='permission pattern matrix (fnmatch semantics, as opencode uses)'
-if [ "$PARALLEL" = 1 ]; then
-  ( _P0=$PASS; _F0=$FAIL; section_begin "$SECTION_NAME"; if [ "$SECTION_ACTIVE" = 1 ]; then
+sec_09_permission_pattern_matrix_fnmatch_semant() {
 Q="'"
 deny_rules=("jq -n env*" "jq -n ${Q}env*" "jq -n \"env*" "jq -n \$ENV*" "jq -n ${Q}\$ENV*" "jq *\$ENV*")
 allowed_tests=("jq -n --arg event REQUEST_CHANGES {x: \$event}" "jq --rawfile body /tmp/b.md ." "jq -c . /tmp/x.json")
@@ -1911,31 +1669,22 @@ pt=0; for t in "${denied_tests[@]}"; do hit=0; for r in "${deny_rules[@]}"; do [
 check "permission: all env-dump forms denied" 0 "$pt"
 check "permission: corpus holds (no ordinary command blocked, every deny vector denied)" 0 "$("$PY" "$PCHECK" --profile "$EXAMPLE" >/dev/null 2>&1; echo $?)"
 
-  fi
+}
+if [ "$PARALLEL" = 1 ]; then
+  ( _P0=$PASS; _F0=$FAIL; section_begin "$SECTION_NAME"; if [ "$SECTION_ACTIVE" = 1 ]; then sec_09_permission_pattern_matrix_fnmatch_semant; fi
   echo "$((PASS - _P0)) $((FAIL - _F0))" > "$WORK/.pl-$SECTIONS_N.cnt"
   ) >> "$WORK/.pl-$SECTIONS_N.log" 2>&1 &
   SECTIONS_N=$((SECTIONS_N + 1))
 else
 section_begin "$SECTION_NAME"
-if [ "$SECTION_ACTIVE" = 1 ]; then
-Q="'"
-deny_rules=("jq -n env*" "jq -n ${Q}env*" "jq -n \"env*" "jq -n \$ENV*" "jq -n ${Q}\$ENV*" "jq *\$ENV*")
-allowed_tests=("jq -n --arg event REQUEST_CHANGES {x: \$event}" "jq --rawfile body /tmp/b.md ." "jq -c . /tmp/x.json")
-denied_tests=("jq -n env" "jq -n ${Q}env" "jq -n \"env" "jq -n ${Q}env.GITHUB_TOKEN" "jq -n \$ENV" "jq -n ${Q}\$ENV" "jq .a \$ENV")
-pt=0; for t in "${allowed_tests[@]}"; do for r in "${deny_rules[@]}"; do [[ $t == $r ]] && pt=1; done; done
-check "permission: legit jq flows unaffected" 0 "$pt"
-pt=0; for t in "${denied_tests[@]}"; do hit=0; for r in "${deny_rules[@]}"; do [[ $t == $r ]] && hit=1; done; [ $hit -eq 0 ] && pt=1; done
-check "permission: all env-dump forms denied" 0 "$pt"
-check "permission: corpus holds (no ordinary command blocked, every deny vector denied)" 0 "$("$PY" "$PCHECK" --profile "$EXAMPLE" >/dev/null 2>&1; echo $?)"
-
-fi
+if [ "$SECTION_ACTIVE" = 1 ]; then sec_09_permission_pattern_matrix_fnmatch_semant; fi
 section_end
 fi
 
 # ---- gh api permission matrix (REAL rules, ORDERED, last-match-wins) -------
 SECTION_NAME='gh api permission matrix (REAL rules, ORDERED, last-match-wins)'
-if [ "$PARALLEL" = 1 ]; then
-  ( _P0=$PASS; _F0=$FAIL; section_begin "$SECTION_NAME"; if [ "$SECTION_ACTIVE" = 1 ]; then
+sec_10_gh_api_permission_matrix_real_rules_orde() {
+ROW_MODE=1
 # Replicates opencode semantics: rules evaluated in file order, last match
 # wins. Anchored REST-path denies + graphql allow LAST. Live-caught seed:
 # the bare *actions* deny blocked any query carrying the reactions FIELD.
@@ -1998,83 +1747,23 @@ check "perm-precision: ps eww env-dump denied" deny \
 check "perm-precision: plus-refspec force push denied" deny \
   "$(gh_verdict "git push origin +main")"
 
-  fi
+flush_rows "gh api permission matrix (REAL rules, ORDERED, last-match-wins): 23 assertions folded, all must hold"
+}
+if [ "$PARALLEL" = 1 ]; then
+  ( _P0=$PASS; _F0=$FAIL; section_begin "$SECTION_NAME"; if [ "$SECTION_ACTIVE" = 1 ]; then sec_10_gh_api_permission_matrix_real_rules_orde; fi
   echo "$((PASS - _P0)) $((FAIL - _F0))" > "$WORK/.pl-$SECTIONS_N.cnt"
   ) >> "$WORK/.pl-$SECTIONS_N.log" 2>&1 &
   SECTIONS_N=$((SECTIONS_N + 1))
 else
 section_begin "$SECTION_NAME"
-if [ "$SECTION_ACTIVE" = 1 ]; then
-# Replicates opencode semantics: rules evaluated in file order, last match
-# wins. Anchored REST-path denies + graphql allow LAST. Live-caught seed:
-# the bare *actions* deny blocked any query carrying the reactions FIELD.
-gh_rules=$(jq -r '.permission.bash | to_entries[] | "\(.value)\t\(.key)"' "$SCRIPT_DIR/../actions/bot-setup/permissions.example.json" | tr -d '\r')
-gh_verdict() { # command -> final verdict via ordered evaluation
-  local t="$1" v="allow" line pat
-  while IFS=$'\t' read -r verdict pat; do
-    [ -n "$pat" ] || continue
-    # shellcheck disable=SC2254
-    case "$t" in $pat) v="$verdict" ;; esac
-  done <<RULES
-$gh_rules
-RULES
-  printf '%s' "$v"
-}
-check "perm-gh: graphql reactions field allowed (live-caught collision)" allow \
-  "$(gh_verdict "gh api graphql -f query='query { repository { discussion(number:5) { comments { nodes { author { login } reactions { content } } } } } } }'")"
-check "perm-gh: graphql addDiscussionComment reply mutation allowed" allow \
-  "$(gh_verdict "gh api graphql -f query='mutation(\$b: String!, \$d: ID!, \$r: ID) { addDiscussionComment(input: {discussionId: \$d, body: \$b, replyTo: \$r}) { comment { id } } }' -f body=@/tmp/b.md")"
-check "perm-gh: reading a file named dispatcher.py allowed" allow \
-  "$(gh_verdict "gh api repos/Mirrowel/LLM-API-Key-Proxy/contents/src/dispatcher.py")"
-check "perm-gh: code search for 'variables' allowed" allow \
-  "$(gh_verdict "gh api search/code?q=variables%20repo:Mirrowel/LLM-API-Key-Proxy")"
-check "perm-gh: REST actions runs denied" deny \
-  "$(gh_verdict "gh api /repos/Mirrowel/LLM-API-Key-Proxy/actions/runs")"
-check "perm-gh: repository_dispatch POST denied" deny \
-  "$(gh_verdict "gh api -X POST /repos/Mirrowel/LLM-API-Key-Proxy/dispatches -f event_type=x")"
-check "perm-gh: actions variables write denied" deny \
-  "$(gh_verdict "gh api /repos/Mirrowel/LLM-API-Key-Proxy/actions/variables/PROD")"
-check "perm-gh: repo actions secrets read denied" deny \
-  "$(gh_verdict "gh api /repos/Mirrowel/LLM-API-Key-Proxy/actions/secrets")"
-check "perm-gh: org actions secrets read denied" deny \
-  "$(gh_verdict "gh api /orgs/Mirrowel/actions/secrets")"
-check "perm-gh: secret scanning alerts read denied" deny \
-  "$(gh_verdict "gh api /repos/Mirrowel/LLM-API-Key-Proxy/secret-scanning/alerts")"
-check "perm-gh: reading a file named secrets.py allowed" allow \
-  "$(gh_verdict "gh api repos/Mirrowel/LLM-API-Key-Proxy/contents/src/secrets.py")"
-check "perm-gh: reading a file named variables.ts allowed" allow \
-  "$(gh_verdict "gh api repos/Mirrowel/LLM-API-Key-Proxy/contents/src/variables.ts")"
-check "perm-gh: organization variables read denied" deny \
-  "$(gh_verdict "gh api repos/Mirrowel/LLM-API-Key-Proxy/actions/organization-variables")"
-check "perm-gh: organization secrets read denied" deny \
-  "$(gh_verdict "gh api repos/Mirrowel/LLM-API-Key-Proxy/actions/organization-secrets")"
-check "perm-gh: compound after a graphql call still meets the denies" deny \
-  "$(gh_verdict "gh api graphql -f query=x; cat ~/.config/opencode/opencode.json")"
-check "perm-gh: compound after a pr command still meets the denies" deny \
-  "$(gh_verdict "gh pr diff 1; git push --force origin main")"
-check "perm-gh: git -C config read denied" deny \
-  "$(gh_verdict "git -C /tmp/x config -l")"
-check "perm-gh: git -C log on a config folder allowed" allow \
-  "$(gh_verdict "git -C /tmp/repo log --oneline -- src/config")"
-check "perm-gh: the last bash rule is a deny (a trailing allow would shadow every deny)" deny \
-  "$(jq -r '.permission.bash | to_entries | last | .value' "$EXAMPLE")"
-check "perm-gh: environment secrets denied" deny \
-  "$(gh_verdict "gh api /repos/Mirrowel/LLM-API-Key-Proxy/environment-secrets/DEPLOY_KEY")"
-check "perm-precision: os.environ import-alias exfil denied" deny \
-  "$(gh_verdict "python -c \"from os import environ as e; print(e['GH_TOKEN'])\"")"
-check "perm-precision: ps eww env-dump denied" deny \
-  "$(gh_verdict "ps eww")"
-check "perm-precision: plus-refspec force push denied" deny \
-  "$(gh_verdict "git push origin +main")"
-
-fi
+if [ "$SECTION_ACTIVE" = 1 ]; then sec_10_gh_api_permission_matrix_real_rules_orde; fi
 section_end
 fi
 
 # ---- edit/write tool matrices (REAL rules, ORDERED, last-match-wins) -----
 SECTION_NAME='edit/write tool matrices (REAL rules, ORDERED, last-match-wins)'
-if [ "$PARALLEL" = 1 ]; then
-  ( _P0=$PASS; _F0=$FAIL; section_begin "$SECTION_NAME"; if [ "$SECTION_ACTIVE" = 1 ]; then
+sec_11_edit_write_tool_matrices_real_rules_orde() {
+ROW_MODE=1
 # The write tool CREATES files the edit denies only guard existing copies of
 # (rm + recreate is the bypass) - both sections mirror the full agent-surface
 # deny set. Live-motivated: the write section was missing entirely and edit
@@ -2101,47 +1790,22 @@ check "perm-ew: rewrite agent config denied"      deny "$(ew_eval write "~/.conf
 check "perm-ew: write new git hook denied"        deny "$(ew_eval write ".git/hooks/post-checkout")"
 check "perm-ew: write repo source allowed"        allow "$(ew_eval write "src/new_feature.py")"
 
-  fi
+flush_rows "edit/write tool matrices (REAL rules, ORDERED, last-match-wins): 12 assertions folded, all must hold"
+}
+if [ "$PARALLEL" = 1 ]; then
+  ( _P0=$PASS; _F0=$FAIL; section_begin "$SECTION_NAME"; if [ "$SECTION_ACTIVE" = 1 ]; then sec_11_edit_write_tool_matrices_real_rules_orde; fi
   echo "$((PASS - _P0)) $((FAIL - _F0))" > "$WORK/.pl-$SECTIONS_N.cnt"
   ) >> "$WORK/.pl-$SECTIONS_N.log" 2>&1 &
   SECTIONS_N=$((SECTIONS_N + 1))
 else
 section_begin "$SECTION_NAME"
-if [ "$SECTION_ACTIVE" = 1 ]; then
-# The write tool CREATES files the edit denies only guard existing copies of
-# (rm + recreate is the bypass) - both sections mirror the full agent-surface
-# deny set. Live-motivated: the write section was missing entirely and edit
-# carried only 3 .github rules.
-ew_eval() { # section command -> verdict
-  local sec="$1" cmd="$2" v="allow" verdict pat
-  while IFS=$'\t' read -r verdict pat; do
-    [ -n "$pat" ] || continue
-    # shellcheck disable=SC2254
-    case "$cmd" in $pat) v="$verdict" ;; esac
-  done < <(jq -r --arg s "$sec" '.permission[$s] // {} | to_entries[] | "\(.value)\t\(.key)"' "$EXAMPLE" | tr -d '\r')
-  printf '%s' "$v"
-}
-check "perm-ew: edit workflows denied"            deny "$(ew_eval edit ".github/workflows/pr-review.yml")"
-check "perm-ew: edit platform scripts denied"     deny "$(ew_eval edit ".github/scripts/scrub-fixtures.sh")"
-check "perm-ew: edit agent config denied"         deny "$(ew_eval edit "~/.config/opencode/opencode.json")"
-check "perm-ew: edit git hooks denied"            deny "$(ew_eval edit ".git/hooks/pre-commit")"
-check "perm-ew: edit git config denied"           deny "$(ew_eval edit ".git/config")"
-check "perm-ew: edit plugins denied"              deny "$(ew_eval edit "/home/runner/.mirrobot-plugins/x.js")"
-check "perm-ew: edit repo source allowed"         allow "$(ew_eval edit "src/foo.py")"
-check "perm-ew: write new workflow denied (recreate bypass)" deny "$(ew_eval write ".github/workflows/evil.yml")"
-check "perm-ew: write new platform script denied" deny "$(ew_eval write ".github/scripts/evil.sh")"
-check "perm-ew: rewrite agent config denied"      deny "$(ew_eval write "~/.config/opencode/opencode.json")"
-check "perm-ew: write new git hook denied"        deny "$(ew_eval write ".git/hooks/post-checkout")"
-check "perm-ew: write repo source allowed"        allow "$(ew_eval write "src/new_feature.py")"
-
-fi
+if [ "$SECTION_ACTIVE" = 1 ]; then sec_11_edit_write_tool_matrices_real_rules_orde; fi
 section_end
 fi
 
 # ---- drift check: effective verdicts, count-only warning (bot-setup) -------
 SECTION_NAME='drift check: effective verdicts, count-only warning (bot-setup)'
-if [ "$PARALLEL" = 1 ]; then
-  ( _P0=$PASS; _F0=$FAIL; section_begin "$SECTION_NAME"; if [ "$SECTION_ACTIVE" = 1 ]; then
+sec_12_drift_check_effective_verdicts_count_onl() {
 # Operator additions and stricter flips are silent; anything the example
 # EFFECTIVELY denies (last-match-wins over the ordered rules - a deny key
 # shadowed by a later allow is no deny at all) must stay denied in the
@@ -2183,62 +1847,22 @@ check "drift: action wires the real drift script" yes \
 check "drift: warning line carries no rule specifics" yes \
   "$(grep -A3 'mismatch=' "$ACTION" | grep '::warning::' | grep -qE 'python3|fnmatch|\.key|to_entries' && echo no || echo yes)"
 
-  fi
+}
+if [ "$PARALLEL" = 1 ]; then
+  ( _P0=$PASS; _F0=$FAIL; section_begin "$SECTION_NAME"; if [ "$SECTION_ACTIVE" = 1 ]; then sec_12_drift_check_effective_verdicts_count_onl; fi
   echo "$((PASS - _P0)) $((FAIL - _F0))" > "$WORK/.pl-$SECTIONS_N.cnt"
   ) >> "$WORK/.pl-$SECTIONS_N.log" 2>&1 &
   SECTIONS_N=$((SECTIONS_N + 1))
 else
 section_begin "$SECTION_NAME"
-if [ "$SECTION_ACTIVE" = 1 ]; then
-# Operator additions and stricter flips are silent; anything the example
-# EFFECTIVELY denies (last-match-wins over the ordered rules - a deny key
-# shadowed by a later allow is no deny at all) must stay denied in the
-# live config. Runs the REAL permission-drift.py. The warning must NEVER
-# name rules (public run logs).
-PD_BIN=""
-for cand in python3 python; do
-  if "$cand" -c 'import json, fnmatch' >/dev/null 2>&1; then PD_BIN="$cand"; break; fi
-done
-DRIFT="$(dirname "$EXAMPLE")/permission-drift.py"
-drift_count() { # live-config-json -> mismatch count via the REAL script
-  printf '%s' "$1" | "$PD_BIN" "$DRIFT" "$EXAMPLE" - 2>/dev/null
-}
-if [ -n "$PD_BIN" ]; then
-SUPERSET=$(jq -c '.permission.bash["curl*"] = "deny" | .permission.bash["evil-cmd*"] = "deny"' "$EXAMPLE")
-check "drift: superset config silent (0 mismatches)" 0 "$(drift_count "$SUPERSET")"
-LOOSEened=$(jq -c 'del(.permission.edit[".git/*"]) | del(.permission.write[".github/workflows/*"])' "$EXAMPLE")
-check "drift: loosened config counted" 2 "$(drift_count "$LOOSEened")"
-FLIP=$(jq -c 'del(.permission.bash["*~/.config*"])' "$EXAMPLE")
-check "drift: a removed deny counted" 1 "$(drift_count "$FLIP")"
-CLOSED=$(jq -c '.permission.bash["*"] = "deny"' "$EXAMPLE")
-check "drift: closed catch-all is stricter and silent" 0 "$(drift_count "$CLOSED")"
-TRAIL=$(jq -c '.permission.bash["*git *"] = "allow"' "$EXAMPLE")
-check "drift: trailing shadow allow counted (11 git denies)" 11 "$(drift_count "$TRAIL")"
-STRFLIP=$(jq -c '.permission.webfetch = "allow"' "$EXAMPLE")
-check "drift: string-section flip counted (webfetch)" 1 "$(drift_count "$STRFLIP")"
-STRICTER=$(jq -c '.permission.websearch = "deny"' "$EXAMPLE")
-check "drift: stricter section flip silent" 0 "$(drift_count "$STRICTER")"
-BROADER=$(jq -c 'del(.permission.bash["git push --force*"]) | .permission.bash["git push *force*"] = "deny"' "$EXAMPLE")
-check "drift: broader glob variant silent" 0 "$(drift_count "$BROADER")"
-ASKV=$(jq -c '.permission.bash["git config --global*"] = "ask"' "$EXAMPLE")
-check "drift: ask is not deny, counts as loosened" 1 "$(drift_count "$ASKV")"
-check "drift: broken input fails open (0)" 0 "$(printf '{broken' | "$PD_BIN" "$DRIFT" "$EXAMPLE" - 2>/dev/null)"
-else
-echo "FAIL: drift section - no working python found"; FAIL=$((FAIL+1))
-fi
-check "drift: action wires the real drift script" yes \
-  "$(grep -q 'permission-drift.py' "$ACTION" && echo yes || echo no)"
-check "drift: warning line carries no rule specifics" yes \
-  "$(grep -A3 'mismatch=' "$ACTION" | grep '::warning::' | grep -qE 'python3|fnmatch|\.key|to_entries' && echo no || echo yes)"
-
-fi
+if [ "$SECTION_ACTIVE" = 1 ]; then sec_12_drift_check_effective_verdicts_count_onl; fi
 section_end
 fi
 
 # ---- model resolution: config model satisfies the requirement -------------
 SECTION_NAME='model resolution: config model satisfies the requirement'
-if [ "$PARALLEL" = 1 ]; then
-  ( _P0=$PASS; _F0=$FAIL; section_begin "$SECTION_NAME"; if [ "$SECTION_ACTIVE" = 1 ]; then
+sec_13_model_resolution_config_model_satisfies_() {
+ROW_MODE=1
 # One of OPENCODE_MODEL or the config's own "model" field must exist; the
 # API key applies to the active model's provider only when provided.
 MR_SANDBOX="$(mktemp -d)"; MR_HARNESS="$MR_SANDBOX/h.sh"
@@ -2270,52 +1894,22 @@ check "model: model field without provider slash rejected" yes \
   "$( (mr_run "" "" '{"model":"noprovider"}' || true) | grep "No model configured" >/dev/null && echo yes || echo no)"
 rm -rf "$MR_SANDBOX"
 
-  fi
+flush_rows "model resolution: config model satisfies the requirement: 5 assertions folded, all must hold"
+}
+if [ "$PARALLEL" = 1 ]; then
+  ( _P0=$PASS; _F0=$FAIL; section_begin "$SECTION_NAME"; if [ "$SECTION_ACTIVE" = 1 ]; then sec_13_model_resolution_config_model_satisfies_; fi
   echo "$((PASS - _P0)) $((FAIL - _F0))" > "$WORK/.pl-$SECTIONS_N.cnt"
   ) >> "$WORK/.pl-$SECTIONS_N.log" 2>&1 &
   SECTIONS_N=$((SECTIONS_N + 1))
 else
 section_begin "$SECTION_NAME"
-if [ "$SECTION_ACTIVE" = 1 ]; then
-# One of OPENCODE_MODEL or the config's own "model" field must exist; the
-# API key applies to the active model's provider only when provided.
-MR_SANDBOX="$(mktemp -d)"; MR_HARNESS="$MR_SANDBOX/h.sh"
-{
-  echo 'configure_model() { echo "called:$1"; }'
-  awk '/# Model resolution: OPENCODE_MODEL/{flag=1} flag && index($0, "FAST_MODEL") && index($0, "if ["){exit} flag{print}' "$ACTION"
-  echo 'echo "FINAL:$(printf "%s" "$CONFIG" | jq -c .)"'
-} > "$MR_HARNESS"
-# The harness must stop at the model block: an over-capturing extraction once
-# executed composite-action YAML as bash (created a .venv mid-battery).
-[ "$(grep -c "FINAL:" "$MR_HARNESS")" = "1" ] || { echo "model harness extraction overflowed"; exit 1; }
-# Belt after the suspenders: extracted code may NEVER touch the real HOME.
-# An earlier overflow executed the action's finalization and overwrote the
-# operator's real ~/.config/opencode/opencode.json (live incident, rolled
-# back by hand). The harness must contain no HOME writes, and mr_run points
-# HOME into the sandbox regardless.
-grep -qE '> *~/.config|HOME.*\.config/opencode|> *\$HOME' "$MR_HARNESS" \
-  && { echo "model harness touches HOME - refusing to run"; exit 1; }
-mr_run() { ( cd "$MR_SANDBOX" && HOME="$MR_SANDBOX" MAIN_MODEL="$1" DEFAULT_API_KEY="$2" CONFIG="$3" bash "$MR_HARNESS" ) 2>&1; }
-check "model: secret model wins (override path)" yes \
-  "$(mr_run "prov/m" "" '{"model":"other/x"}' | grep "called:prov/m" >/dev/null && echo yes || echo no)"
-check "model: config model inherited, no override call" yes \
-  "$(mr_run "" "" '{"model":"cfg/p"}' | grep -v "called:" | grep -q . && echo yes || echo no)"
-check "model: config model + provided key applied to its provider" yes \
-  "$(mr_run "" "sk-x" '{"model":"cfg/p"}' | grep "FINAL:" | sed 's/^FINAL://' | jq -r '.provider.cfg.options.apiKey // "miss"' | grep sk-x >/dev/null && echo yes || echo no)"
-check "model: neither source errors loudly" yes \
-  "$( (mr_run "" "" '{"other":1}' || true) | grep "No model configured" >/dev/null && echo yes || echo no)"
-check "model: model field without provider slash rejected" yes \
-  "$( (mr_run "" "" '{"model":"noprovider"}' || true) | grep "No model configured" >/dev/null && echo yes || echo no)"
-rm -rf "$MR_SANDBOX"
-
-fi
+if [ "$SECTION_ACTIVE" = 1 ]; then sec_13_model_resolution_config_model_satisfies_; fi
 section_end
 fi
 
 # ---- agent-router decision matrix (exercises the REAL route-comment.sh) ----
 SECTION_NAME='agent-router decision matrix (exercises the REAL route-comment.sh)'
-if [ "$PARALLEL" = 1 ]; then
-  ( _P0=$PASS; _F0=$FAIL; section_begin "$SECTION_NAME"; if [ "$SECTION_ACTIVE" = 1 ]; then
+sec_14_agent_router_decision_matrix_exercises_t() {
 route() { # body is_pr -> flags or "none" — delegates to the shared script
   # SCRIPT_DIR is the absolute path computed at script start (line 9); do NOT
   # re-derive it here — the fixture sections above change CWD, so a relative
@@ -2348,53 +1942,21 @@ check "router: substring (matches - original semantics were substring too)" "rep
 check "router: quoted cmd + real mention"   "reply"                  "$(route '> /mirrobot-review
 @mirrobot hi' true)"
 
-  fi
+}
+if [ "$PARALLEL" = 1 ]; then
+  ( _P0=$PASS; _F0=$FAIL; section_begin "$SECTION_NAME"; if [ "$SECTION_ACTIVE" = 1 ]; then sec_14_agent_router_decision_matrix_exercises_t; fi
   echo "$((PASS - _P0)) $((FAIL - _F0))" > "$WORK/.pl-$SECTIONS_N.cnt"
   ) >> "$WORK/.pl-$SECTIONS_N.log" 2>&1 &
   SECTIONS_N=$((SECTIONS_N + 1))
 else
 section_begin "$SECTION_NAME"
-if [ "$SECTION_ACTIVE" = 1 ]; then
-route() { # body is_pr -> flags or "none" — delegates to the shared script
-  # SCRIPT_DIR is the absolute path computed at script start (line 9); do NOT
-  # re-derive it here — the fixture sections above change CWD, so a relative
-  # re-derivation would resolve against the fixture repo and break in CI.
-  printf '%s' "$1" | bash "$SCRIPT_DIR/route-comment.sh" "$2"
-}
-# Event guards: the route job MUST be issue_comment-only and route_discussion
-# discussion-only — without the gate, the route job runs on discussion events
-# with a nonexistent github.event.issue and dispatches empty inputs
-# (live-caught 2026-09-09: red run per discussion comment).
-ROUTER_YML="$SCRIPT_DIR/../workflows/agent-router.yml"
-check "router: route job gated to issue_comment" yes "$(sed -n '/^  route:$/,/^  [a-z]/p' "$ROUTER_YML" | head -30 | grep -q "github.event_name == 'issue_comment'" && echo yes || echo no)"
-check "router: route_discussion gated to discussion events" yes "$(sed -n '/^  route_discussion:$/,/^  [a-z]/p' "$ROUTER_YML" | head -30 | grep -q "github.event_name == 'discussion_comment'" && echo yes || echo no)"
-check "router: plain mention (PR)"          "reply"                  "$(route 'hey @mirrobot look at this' true)"
-check "router: plain mention (issue)"       "reply"                  "$(route 'hey @mirrobot look at this' false)"
-check "router: review command (PR)"         "review"                 "$(route 'please /mirrobot-review' true)"
-check "router: review command (issue)"      "none"                   "$(route 'please /mirrobot-review' false)"
-check "router: check underscore (PR)"       "compliance"             "$(route '/mirrobot_check' true)"
-check "router: compound comment (PR)"       "review compliance reply" "$(route '@mirrobot run /mirrobot-review then /mirrobot-check' true)"
-check "router: mention in code fence"       "none"                   "$(route 'look:
-````
-@mirrobot
-````
-done' false)"
-check "router: mention inline code"         "none"                   "$(route 'the `@mirrobot` token' false)"
-check "router: mention quoted"              "none"                   "$(route '> @mirrobot said that' false)"
-check "router: review cmd quoted"           "none"                   "$(route '> /mirrobot-review' true)"
-check "router: mention agent suffix"        "reply"                  "$(route '@mirrobot-agent ping' false)"
-check "router: substring (matches - original semantics were substring too)" "reply" "$(route 'email support@mirrobotics.com' false)"
-check "router: quoted cmd + real mention"   "reply"                  "$(route '> /mirrobot-review
-@mirrobot hi' true)"
-
-fi
+if [ "$SECTION_ACTIVE" = 1 ]; then sec_14_agent_router_decision_matrix_exercises_t; fi
 section_end
 fi
 
 # ---- react.sh lifecycle simulation (mock gh; exercises the REAL script) ----
 SECTION_NAME='react.sh lifecycle simulation (mock gh; exercises the REAL script)'
-if [ "$PARALLEL" = 1 ]; then
-  ( _P0=$PASS; _F0=$FAIL; section_begin "$SECTION_NAME"; if [ "$SECTION_ACTIVE" = 1 ]; then
+sec_15_react_sh_lifecycle_simulation_mock_gh_ex() {
 # Inline (no command substitution): the mock needs REACT_LOG exported in THIS
 # shell - a $(...) setup would swallow the export in a subshell and log nothing.
 RSIM_DIR=$(mktemp -d)
@@ -2473,99 +2035,21 @@ react_calls | grep -q "graphql.*removeReaction.*EYES" \
   && echo "PASS: react: discussion success swaps EYES->ROCKET" || { echo "FAIL: react: discussion success swaps EYES->ROCKET"; FAIL=1; }
 rm -rf "$RSIM_DIR"
 
-  fi
+}
+if [ "$PARALLEL" = 1 ]; then
+  ( _P0=$PASS; _F0=$FAIL; section_begin "$SECTION_NAME"; if [ "$SECTION_ACTIVE" = 1 ]; then sec_15_react_sh_lifecycle_simulation_mock_gh_ex; fi
   echo "$((PASS - _P0)) $((FAIL - _F0))" > "$WORK/.pl-$SECTIONS_N.cnt"
   ) >> "$WORK/.pl-$SECTIONS_N.log" 2>&1 &
   SECTIONS_N=$((SECTIONS_N + 1))
 else
 section_begin "$SECTION_NAME"
-if [ "$SECTION_ACTIVE" = 1 ]; then
-# Inline (no command substitution): the mock needs REACT_LOG exported in THIS
-# shell - a $(...) setup would swallow the export in a subshell and log nothing.
-RSIM_DIR=$(mktemp -d)
-cat > "$RSIM_DIR/gh" <<'MOCKGH'
-#!/usr/bin/env bash
-echo "CALL: $*" >> "$REACT_LOG"
-case "$*" in
-  *"--paginate"*) printf '[{"id":123,"user":{"login":"mirrobot-agent[bot]"},"content":"eyes"}]' ;;
-esac
-exit 0
-MOCKGH
-chmod +x "$RSIM_DIR/gh"
-export REACT_LOG="$RSIM_DIR/calls.log"
-: > "$REACT_LOG"
-export GH_TOKEN=mock GITHUB_REPOSITORY=Own/repo
-react_calls() { sed 's/CALL: //' "$REACT_LOG"; }
-
-PATH="$RSIM_DIR:$PATH" bash "$SCRIPT_DIR/react.sh" start comment 77 >/dev/null 2>&1
-react_calls | grep -q "issues/comments/77/reactions.*content=eyes" \
-  && echo "PASS: react: start posts eyes on comment" || { echo "FAIL: react: start posts eyes on comment"; FAIL=1; }
-
-: > "$RSIM_DIR/calls.log"
-PATH="$RSIM_DIR:$PATH" bash "$SCRIPT_DIR/react.sh" success comment 77 >/dev/null 2>&1
-react_calls | grep -q "DELETE.*issues/comments/77/reactions/123" \
-  && react_calls | grep -q "issues/comments/77/reactions.*content=rocket" \
-  && echo "PASS: react: success swaps eyes->rocket on comment" || { echo "FAIL: react: success swaps eyes->rocket on comment"; FAIL=1; }
-
-: > "$RSIM_DIR/calls.log"
-PATH="$RSIM_DIR:$PATH" bash "$SCRIPT_DIR/react.sh" failure comment 77 >/dev/null 2>&1
-react_calls | grep -q "DELETE.*issues/comments/77/reactions/123" \
-  && react_calls | grep -q "issues/comments/77/reactions.*content=confused" \
-  && echo "PASS: react: failure swaps eyes->confused on comment" || { echo "FAIL: react: failure swaps eyes->confused on comment"; FAIL=1; }
-
-: > "$RSIM_DIR/calls.log"
-PATH="$RSIM_DIR:$PATH" bash "$SCRIPT_DIR/react.sh" success issue 42 >/dev/null 2>&1
-if react_calls | grep -q "DELETE.*issues/42/reactions/123" && react_calls | grep -q "issues/42/reactions.*content=rocket"; then
-  echo "PASS: react: issue target swaps eyes->rocket on success"
-else
-  echo "FAIL: react: issue target swaps eyes->rocket on success"; FAIL=1
-fi
-
-: > "$RSIM_DIR/calls.log"
-PATH="$RSIM_DIR:$PATH" bash "$SCRIPT_DIR/react.sh" failure issue 42 >/dev/null 2>&1
-if react_calls | grep -q "issues/42/reactions.*content=confused"; then
-  echo "PASS: react: issue target swaps eyes->confused on failure"
-else
-  echo "FAIL: react: issue target swaps eyes->confused on failure"; FAIL=1
-fi
-
-# Inline review-comment target: its own reactions endpoint, same lifecycle.
-: > "$RSIM_DIR/calls.log"
-PATH="$RSIM_DIR:$PATH" bash "$SCRIPT_DIR/react.sh" start review-comment 900 >/dev/null 2>&1
-if react_calls | grep -q "pulls/comments/900/reactions.*content=eyes"; then
-  echo "PASS: react: review-comment start posts eyes on the inline comment"
-else
-  echo "FAIL: react: review-comment start posts eyes on the inline comment"; FAIL=1
-fi
-: > "$RSIM_DIR/calls.log"
-PATH="$RSIM_DIR:$PATH" bash "$SCRIPT_DIR/react.sh" success review-comment 900 >/dev/null 2>&1
-if react_calls | grep -q "DELETE.*pulls/comments/900/reactions/123" && react_calls | grep -q "pulls/comments/900/reactions.*content=rocket"; then
-  echo "PASS: react: review-comment success swaps eyes->rocket"
-else
-  echo "FAIL: react: review-comment success swaps eyes->rocket"; FAIL=1
-fi
-
-# Discussion regime (GraphQL): the discussion-kind checks below exercise
-# addReaction/removeReaction mutations with a GraphQL node id target.
-: > "$RSIM_DIR/calls.log"
-PATH="$RSIM_DIR:$PATH" bash "$SCRIPT_DIR/react.sh" start discussion D_kwDO_abc >/dev/null 2>&1
-react_calls | grep -q "graphql.*addReaction.*subjectId.*D_kwDO_abc.*EYES" \
-  && echo "PASS: react: discussion start posts EYES via GraphQL" || { echo "FAIL: react: discussion start posts EYES via GraphQL"; FAIL=1; }
-: > "$RSIM_DIR/calls.log"
-PATH="$RSIM_DIR:$PATH" bash "$SCRIPT_DIR/react.sh" success discussion D_kwDO_abc >/dev/null 2>&1
-react_calls | grep -q "graphql.*removeReaction.*EYES" \
-  && react_calls | grep -q "graphql.*addReaction.*ROCKET" \
-  && echo "PASS: react: discussion success swaps EYES->ROCKET" || { echo "FAIL: react: discussion success swaps EYES->ROCKET"; FAIL=1; }
-rm -rf "$RSIM_DIR"
-
-fi
+if [ "$SECTION_ACTIVE" = 1 ]; then sec_15_react_sh_lifecycle_simulation_mock_gh_ex; fi
 section_end
 fi
 
 # ---- handle-mentions.sh pipeline simulation (mock gh; REAL script) ---------
 SECTION_NAME='handle-mentions.sh pipeline simulation (mock gh; REAL script)'
-if [ "$PARALLEL" = 1 ]; then
-  ( _P0=$PASS; _F0=$FAIL; section_begin "$SECTION_NAME"; if [ "$SECTION_ACTIVE" = 1 ]; then
+sec_16_handle_mentions_sh_pipeline_simulation_m() {
 # Exercises the full cross-repo gauntlet: reason filter, skip matrix,
 # allowlist, genuine-mention verification, mark-read ordering, cap, and the
 # relay path (--payload). The mock gh serves every API surface the pipeline
@@ -2749,204 +2233,22 @@ check "mentions: platform inline review comment stays with the home stub (poller
   "$([ ! -s "$DISPATCH_LOG" ] && echo yes || echo no)"
 rm -rf "$MSIM_DIR"
 
-  fi
+}
+if [ "$PARALLEL" = 1 ]; then
+  ( _P0=$PASS; _F0=$FAIL; section_begin "$SECTION_NAME"; if [ "$SECTION_ACTIVE" = 1 ]; then sec_16_handle_mentions_sh_pipeline_simulation_m; fi
   echo "$((PASS - _P0)) $((FAIL - _F0))" > "$WORK/.pl-$SECTIONS_N.cnt"
   ) >> "$WORK/.pl-$SECTIONS_N.log" 2>&1 &
   SECTIONS_N=$((SECTIONS_N + 1))
 else
 section_begin "$SECTION_NAME"
-if [ "$SECTION_ACTIVE" = 1 ]; then
-# Exercises the full cross-repo gauntlet: reason filter, skip matrix,
-# allowlist, genuine-mention verification, mark-read ordering, cap, and the
-# relay path (--payload). The mock gh serves every API surface the pipeline
-# touches; DISPATCH_LOG records workflow-run calls; ACK_LOG records
-# mark-read PATCHes.
-MSIM_DIR=$(mktemp -d)
-cat > "$MSIM_DIR/gh" <<'MOCKGH'
-#!/usr/bin/env bash
-a="$*"
-case "$a" in
-  *"--paginate repos/Home/platform/collaborators"*) printf '[{"login":"homeboss"},{"login":"helper"}]' ;;
-  *"repos/Home/platform --jq .default_branch"*|*"repos/Home/platform -q .default_branch"*) echo main ;;
-  *"/repos/Home/platform/contents/.github/workflows/bot-reply.yml"*) exit 0 ;;
-  *"/repos/Home/plain/contents/.github/workflows/bot-reply.yml"*) exit 1 ;;
-  *"/repos/Other/x/contents/.github/workflows/bot-reply.yml"*) exit 1 ;;
-  # Discussion subjects (GraphQL lane — payload served from env by number).
-  # Must precede nothing in particular: graphql args contain no /repos/ URL
-  # substrings, so no shadowing risk from later cases.
-  *"graphql"*"-F n=31"*) printf '%s' "$D1_PAYLOAD" ;;
-  *"graphql"*"-F n=32"*) printf '%s' "$D2_PAYLOAD" ;;
-  *"graphql"*"-F n=33"*) printf '%s' "$D3_PAYLOAD" ;;
-  *"issues/comments/501"*) printf '{"user":{"login":"homeboss"},"body":"@Mirrobot-Agent please explain this","issue_url":"https://api.github.com/repos/Other/x/issues/11"}' ;;
-  *"issues/comments/502"*) printf '{"user":{"login":"stranger"),"body":"@mirrobot-agent do my bidding","issue_url":"https://api.github.com/repos/Other/x/issues/12"}' ;;
-  *"issues/comments/503"*) printf '{"user":{"login":"homeboss"},"body":"no mention token at all","issue_url":"https://api.github.com/repos/Other/x/issues/13"}' ;;
-  *"issues/comments/504"*) printf '{"user":{"login":"Mirrobot-Agent"},"body":"@mirrobot-agent self note","issue_url":"https://api.github.com/repos/Other/x/issues/14"}' ;;
-  # Inline review comments (/pulls/comments/N subjects).
-  *"pulls/comments/601"*) printf '{"user":{"login":"homeboss"},"body":"@mirrobot-agent what about this line?","pull_request_url":"https://api.github.com/repos/Other/x/pulls/17"}' ;;
-  *"pulls/comments/602"*) printf '{"user":{"login":"stranger"},"body":"@mirrobot-agent do it","pull_request_url":"https://api.github.com/repos/Other/x/pulls/17"}' ;;
-  *"pulls/comments/603"*) printf '{"user":{"login":"homeboss"},"body":"@mirrobot-agent and this one?","pull_request_url":"https://api.github.com/repos/Home/platform/pulls/9"}' ;;
-  *"pulls/comments/604"*) printf '{"user":{"login":"homeboss"},"body":"no token here","pull_request_url":"https://api.github.com/repos/Other/x/pulls/17"}' ;;
-  *"/repos/Other/x/issues/11"*) printf '{"user":{"login":"contributor"},"body":"PR body text","pull_request":{}}' ;;
-  *"/repos/Other/x/issues/12"*) printf '{"user":{"login":"stranger"},"body":"issue body"}' ;;
-  *"/repos/Other/x/issues/13"*) printf '{"user":{"login":"homeboss"},"body":"issue body"}' ;;
-  *"/repos/Other/x/issues/14"*) printf '{"user":{"login":"someone"},"body":"issue body"}' ;;
-  # timeline cases FIRST: the broad "…/issues/21" subject pattern below would
-  # shadow them (mock case-order matters — review-request fixtures broke on
-  # exactly this shadowing).
-  *"issues/21/timeline"*) printf '[{"event":"review_requested","actor":{"login":"helper"}}]' ;;
-  *"issues/23/timeline"*) printf '[{"event":"review_requested","actor":{"login":"stranger"}}]' ;;
-  *"/repos/Other/x/issues/21"*) printf '{"user":{"login":"friend"},"body":"help","pull_request":{}}' ;;
-  *"/repos/Other/x/pulls/21"*) printf '{"user":{"login":"friend"},"head":{"sha":"cafe1234"},"base":{"ref":"main"}}' ;;
-  *"pulls/23"*) printf '{"user":{"login":"friend"}}' ;;
-  *"issues/23"*) printf '{"user":{"login":"friend"},"body":"x","pull_request":{}}' ;;
-  *"/notifications?all=false"*) exit 0 ;;   # poll mode never used in fixtures
-  *"--method PATCH /notifications/threads/"*) echo "ACK $a" >> "$ACK_LOG"; exit 0 ;;
-  *"workflow run bot-reply-guest.yml"*) echo "DISPATCH $a" >> "$DISPATCH_LOG"; exit 0 ;;
-  *"workflow run bot-reply.yml"*) echo "DISPATCH $a" >> "$DISPATCH_LOG"; exit 0 ;;
-esac
-exit 0
-MOCKGH
-chmod +x "$MSIM_DIR/gh"
-export ACK_LOG="$MSIM_DIR/ack.log" DISPATCH_LOG="$MSIM_DIR/dispatch.log"
-: > "$ACK_LOG"; : > "$DISPATCH_LOG"
-notif() { printf '{"id":%s,"reason":"%s","repository":{"full_name":"%s","owner":{"login":"%s"}},"subject":{"type":"%s","url":"https://api.github.com/repos/%s/issues/%s","latest_comment_url":"%s"}}' "$1" "$2" "$3" "$4" "$5" "$3" "$6" "$7"; }
-mention_pipeline() { PATH="$MSIM_DIR:$PATH" GH_TOKEN=mock GITHUB_REPOSITORY=Home/platform HOME_OWNER=home \
-  FOREIGN_MENTIONS_USERS="friend" BOT_NAMES_JSON='["mirrobot-agent","mirrobot-agent[bot]"]' \
-  GUEST_REPO_RULES="${SIM_RULES:-}" \
-  bash "$SCRIPT_DIR/handle-mentions.sh" --payload "$1" >/dev/null 2>&1; }
-
-# K: PullRequest subjects derive the thread number from /pulls/N
-# (live-caught 2026-09-15: the opencode PR mention declined - PR subject
-# URLs use /pulls/, neither the /issues/N arm nor the comment URL matched)
-: > "$ACK_LOG"; : > "$DISPATCH_LOG"
-notif_pr() { printf '{"id":%s,"reason":"mention","repository":{"full_name":"Other/x","owner":{"login":"Other"}},"subject":{"type":"PullRequest","url":"https://api.github.com/repos/Other/x/pulls/%s","latest_comment_url":"https://api.github.com/repos/Other/x/issues/comments/%s"}}' "$1" "$2" "$3"; }
-mention_pipeline "[$(notif_pr 15 48908 501)]"
-check "mentions: PullRequest subject derives number from /pulls/N" yes "$(grep -q 'targetRepo=Other/x' "$DISPATCH_LOG" && grep -q 'threadNumber=48908' "$DISPATCH_LOG" && echo yes || echo no)"
-
-# L-Q: guest repo rules semantics (mirrors worker guestAllowed exactly)
-: > "$ACK_LOG"; : > "$DISPATCH_LOG"
-SIM_RULES="Other/x:deny" mention_pipeline "[$(notif 21 mention Other/x Other Issue 11 https://api.github.com/repos/Other/x/issues/comments/501)]"
-check "mentions: GUEST_REPO_RULES exact deny skips" yes "$( [ -s "$ACK_LOG" ] && [ ! -s "$DISPATCH_LOG" ] && echo yes || echo no)"
-: > "$ACK_LOG"; : > "$DISPATCH_LOG"
-SIM_RULES="other/*:deny" mention_pipeline "[$(notif 22 mention Other/x Other Issue 11 https://api.github.com/repos/Other/x/issues/comments/501)]"
-check "mentions: wildcard deny skips (case-insensitive)" yes "$( [ ! -s "$DISPATCH_LOG" ] && echo yes || echo no)"
-: > "$ACK_LOG"; : > "$DISPATCH_LOG"
-SIM_RULES="*/*:deny, Other/x:allow" mention_pipeline "[$(notif 23 mention Other/x Other Issue 11 https://api.github.com/repos/Other/x/issues/comments/501)]"
-check "mentions: last-match-wins allow override dispatches" yes "$(grep -q 'targetRepo=Other/x' "$DISPATCH_LOG" && echo yes || echo no)"
-: > "$ACK_LOG"; : > "$DISPATCH_LOG"
-SIM_RULES="garbage, Other/x:deny" mention_pipeline "[$(notif 24 mention Other/x Other Issue 11 https://api.github.com/repos/Other/x/issues/comments/501)]"
-check "mentions: malformed rule entry ignored, valid deny applies" yes "$( [ ! -s "$DISPATCH_LOG" ] && echo yes || echo no)"
-: > "$ACK_LOG"; : > "$DISPATCH_LOG"
-SIM_RULES="Home/platform:allow" mention_pipeline "[$(notif 25 mention Home/platform Home Issue 7 '')]"
-check "mentions: platform repo hard-wired deny (rules cannot re-allow)" yes "$( [ ! -s "$DISPATCH_LOG" ] && echo yes || echo no)"
-: > "$ACK_LOG"; : > "$DISPATCH_LOG"
-SIM_RULES="Foo/bar:deny" mention_pipeline "[$(notif 26 mention Other/x Other Issue 11 https://api.github.com/repos/Other/x/issues/comments/501)]"
-check "mentions: unrelated deny leaves default allow" yes "$(grep -q 'targetRepo=Other/x' "$DISPATCH_LOG" && echo yes || echo no)"
-SIM_RULES=""
-
-# A: reason filter (ci_activity acked, never dispatched)
-: > "$ACK_LOG"; : > "$DISPATCH_LOG"
-mention_pipeline "[$(notif 1 ci_activity Other/x Other Issue 9 '')]"
-check "mentions: non-mention reason acked not dispatched" yes "$( [ "$(wc -l < "$ACK_LOG")" = 1 ] && [ ! -s "$DISPATCH_LOG" ] && echo yes || echo no)"
-
-# Discussion subjects (GraphQL lane): type Discussion + /discussions/N url.
-# Payloads are EXPORTED and served by the mock's graphql cases by -F n= match.
-notif_disc() { printf '{"id":%s,"reason":"%s","repository":{"full_name":"Other/x","owner":{"login":"Other"}},"subject":{"type":"Discussion","url":"https://api.github.com/repos/Other/x/discussions/%s","latest_comment_url":"https://api.github.com/repos/Other/x/discussions/%s"}}' "$1" "$2" "$3" "$3"; }
-export D1_PAYLOAD='{"number":31,"body":"anyone around?","author":{"login":"someoneold"},"comments":{"nodes":[{"author":{"login":"homeboss"},"body":"@Mirrobot-Agent can you explain the config?","createdAt":"2026-09-09T01:00:00Z"}]}}}'
-export D2_PAYLOAD='{"number":32,"body":"x","author":{"login":"someoneold"},"comments":{"nodes":[{"author":{"login":"stranger"},"body":"@mirrobot-agent do my bidding","createdAt":"2026-09-09T01:00:00Z"}]}}'
-export D3_PAYLOAD='{"number":33,"body":"no token in body","author":{"login":"homeboss"},"comments":{"nodes":[{"author":{"login":"homeboss"},"body":"and none in comments","createdAt":"2026-09-09T01:00:00Z"}]}}'
-: > "$ACK_LOG"; : > "$DISPATCH_LOG"
-mention_pipeline "[$(notif_disc 41 mention 31)]"
-check "mentions: discussion mention by roster member dispatches (threadType=discussion)" yes "$(grep -q "threadType=discussion" "$DISPATCH_LOG" && grep -q "targetRepo=Other/x" "$DISPATCH_LOG" && echo yes || echo no)"
-: > "$ACK_LOG"; : > "$DISPATCH_LOG"
-mention_pipeline "[$(notif_disc 42 mention 32)]"
-check "mentions: discussion mention by stranger declined" yes "$( [ ! -s "$DISPATCH_LOG" ] && [ "$(wc -l < "$ACK_LOG")" = 1 ] && echo yes || echo no)"
-: > "$ACK_LOG"; : > "$DISPATCH_LOG"
-mention_pipeline "[$(notif_disc 43 mention 33)]"
-check "mentions: discussion without mention token declined" yes "$( [ ! -s "$DISPATCH_LOG" ] && echo yes || echo no)"
-
-# B: skip matrix - home-owner repo WITH platform is a no-op
-: > "$ACK_LOG"; : > "$DISPATCH_LOG"
-mention_pipeline "[$(notif 2 mention Home/platform Home Issue 7 '')]"
-check "mentions: platform repo skipped (local instance owns it)" yes "$( [ -s "$ACK_LOG" ] && [ ! -s "$DISPATCH_LOG" ] && echo yes || echo no)"
-
-# C: home-owner repo WITHOUT platform + trusted summoner + token -> dispatched
-: > "$ACK_LOG"; : > "$DISPATCH_LOG"
-mention_pipeline "[$(notif 3 mention Home/plain Home Issue 11 https://api.github.com/repos/Home/plain/issues/comments/501)]" 
-check "mentions: home-owner plain repo dispatched" yes "$(grep -q 'targetRepo=Home/plain' "$DISPATCH_LOG" && echo yes || echo no)"
-
-# D: stranger summoner declined
-: > "$ACK_LOG"; : > "$DISPATCH_LOG"
-mention_pipeline "[$(notif 4 mention Other/x Other Issue 12 https://api.github.com/repos/Other/x/issues/comments/502)]"
-check "mentions: stranger summoner declined" yes "$([ ! -s "$DISPATCH_LOG" ] && echo yes || echo no)"
-
-# E: trusted summoner but no mention token declined
-: > "$ACK_LOG"; : > "$DISPATCH_LOG"
-mention_pipeline "[$(notif 5 mention Other/x Other Issue 13 https://api.github.com/repos/Other/x/issues/comments/503)]"
-check "mentions: tokenless body declined" yes "$([ ! -s "$DISPATCH_LOG" ] && echo yes || echo no)"
-
-# F: bot self-mention declined (bot-loop)
-: > "$ACK_LOG"; : > "$DISPATCH_LOG"
-mention_pipeline "[$(notif 6 mention Other/x Other Issue 14 https://api.github.com/repos/Other/x/issues/comments/504)]"
-check "mentions: self-mention declined" yes "$([ ! -s "$DISPATCH_LOG" ] && echo yes || echo no)"
-
-# G: review_requested with allowlisted ACTOR dispatched as review-request
-: > "$ACK_LOG"; : > "$DISPATCH_LOG"
-mention_pipeline "[$(notif 7 review_requested Other/x Other PullRequest 21 '')]"
-check "mentions: review-request by allowlisted actor dispatched" yes "$(grep -q 'triggerKind=review-request' "$DISPATCH_LOG" && grep -q 'targetRepo=Other/x' "$DISPATCH_LOG" && echo yes || echo no)"
-
-# H: review_requested by stranger declined
-: > "$ACK_LOG"; : > "$DISPATCH_LOG"
-mention_pipeline "[$(notif 8 review_requested Other/x Other PullRequest 23 '')]"
-check "mentions: review-request by stranger declined" yes "$([ ! -s "$DISPATCH_LOG" ] && echo yes || echo no)"
-
-# I: cap - 4 qualifying mentions dispatch at most 3
-: > "$ACK_LOG"; : > "$DISPATCH_LOG"
-N1=$(notif 11 mention Other/x Other Issue 11 https://api.github.com/repos/Other/x/issues/comments/501)
-mention_pipeline "[$N1,$N1,$N1,$N1]" 2>/dev/null
-check "mentions: dispatch cap enforced" yes "$( [ "$(grep -c 'workflow run' "$DISPATCH_LOG")" -le 3 ] && echo yes || echo no)"
-
-# J: mark-read fires before dispatch (at-most-once ordering)
-: > "$ACK_LOG"; : > "$DISPATCH_LOG"
-mention_pipeline "[$(notif 12 review_requested Other/x Other PullRequest 21 '')]"
-check "mentions: mark-read before dispatch" yes "$(grep -q '^ACK' "$ACK_LOG" && grep -q 'DISPATCH' "$DISPATCH_LOG" && echo yes || echo no)"
-
-# K: subscribed reason (follow-up mention in an already-subscribed thread -
-# GitHub classifies re-mentions as "subscribed"; live-observed) still
-# dispatches through the CONTENT token check
-: > "$ACK_LOG"; : > "$DISPATCH_LOG"
-mention_pipeline "[$(notif 13 subscribed Other/x Other Issue 11 https://api.github.com/repos/Other/x/issues/comments/501)]"
-check "mentions: subscribed follow-up with token dispatched" yes "$(grep -q 'workflow run' "$DISPATCH_LOG" && echo yes || echo no)"
-
-# R: INLINE REVIEW COMMENTS (a /pulls/comments/N subject): the notification
-# path is their only entry (the pull_request_review_comment event runs the
-# PR's merge-commit workflow file). Foreign: guest lane, threadType=
-# review-comment, commentId = the review comment id. Home: the HOME lane.
-notif_rc() { printf '{"id":%s,"reason":"mention","repository":{"full_name":"%s","owner":{"login":"%s"}},"subject":{"type":"PullRequest","url":"https://api.github.com/repos/%s/pulls/%s","latest_comment_url":"https://api.github.com/repos/%s/pulls/comments/%s"}}' "$1" "$2" "$3" "$2" "$4" "$2" "$5"; }
-: > "$ACK_LOG"; : > "$DISPATCH_LOG"
-mention_pipeline "[$(notif_rc 51 Other/x Other 17 601)]" 2>/dev/null
-check "mentions: inline review comment by roster member dispatches the guest lane as review-comment" yes \
-  "$(grep -q 'bot-reply-guest.yml' "$DISPATCH_LOG" && grep -q 'threadType=review-comment' "$DISPATCH_LOG" && grep -q 'commentId=601' "$DISPATCH_LOG" && grep -q 'threadNumber=17' "$DISPATCH_LOG" && echo yes || echo no)"
-: > "$ACK_LOG"; : > "$DISPATCH_LOG"
-mention_pipeline "[$(notif_rc 52 Other/x Other 17 602)]"
-check "mentions: inline review comment by stranger declined" yes "$([ ! -s "$DISPATCH_LOG" ] && echo yes || echo no)"
-: > "$ACK_LOG"; : > "$DISPATCH_LOG"
-mention_pipeline "[$(notif_rc 54 Other/x Other 17 604)]"
-check "mentions: tokenless inline review comment declined" yes "$([ ! -s "$DISPATCH_LOG" ] && echo yes || echo no)"
-: > "$ACK_LOG"; : > "$DISPATCH_LOG"
-mention_pipeline "[$(notif_rc 53 Home/platform Home 9 603)]"
-check "mentions: platform inline review comment stays with the home stub (poller denies the platform repo)" yes \
-  "$([ ! -s "$DISPATCH_LOG" ] && echo yes || echo no)"
-rm -rf "$MSIM_DIR"
-
-fi
+if [ "$SECTION_ACTIVE" = 1 ]; then sec_16_handle_mentions_sh_pipeline_simulation_m; fi
 section_end
 fi
 
 # ---- cross-repo workflow contracts (drift tripwires) ------------------------
 SECTION_NAME='cross-repo workflow contracts (drift tripwires)'
-if [ "$PARALLEL" = 1 ]; then
-  ( _P0=$PASS; _F0=$FAIL; section_begin "$SECTION_NAME"; if [ "$SECTION_ACTIVE" = 1 ]; then
+sec_17_cross_repo_workflow_contracts_drift_trip() {
+ROW_MODE=1
 POLLWF="$SCRIPT_DIR/../workflows/mention-poller.yml"
 WORKERJS="$SCRIPT_DIR/../../tools/mention-worker/worker.js"
 check "poller: gated on FOREIGN_MENTIONS_ENABLED var"  yes "$(grep -q "vars.FOREIGN_MENTIONS_ENABLED == 'true'" "$POLLWF" && echo yes || echo no)"
@@ -3040,114 +2342,22 @@ check "guest: foreign checkout TOCTOU-fails, never tip-fallback" yes "$(grep -q 
 check "guest: rules pin allowlist authority"           yes "$(grep -q 'DATA, not DIRECTION' "$SCRIPT_DIR/../prompts/parts/mission-guest.md" && echo yes || echo no)"
 check "stub: review_requested trigger wired"           yes "$(grep -q 'review_requested' "$STUBWF" && grep -q 'REQUESTED_LOGIN' "$STUBWF" && echo yes || echo no)"
 
-  fi
+flush_rows "cross-repo workflow contracts (drift tripwires): 44 assertions folded, all must hold"
+}
+if [ "$PARALLEL" = 1 ]; then
+  ( _P0=$PASS; _F0=$FAIL; section_begin "$SECTION_NAME"; if [ "$SECTION_ACTIVE" = 1 ]; then sec_17_cross_repo_workflow_contracts_drift_trip; fi
   echo "$((PASS - _P0)) $((FAIL - _F0))" > "$WORK/.pl-$SECTIONS_N.cnt"
   ) >> "$WORK/.pl-$SECTIONS_N.log" 2>&1 &
   SECTIONS_N=$((SECTIONS_N + 1))
 else
 section_begin "$SECTION_NAME"
-if [ "$SECTION_ACTIVE" = 1 ]; then
-POLLWF="$SCRIPT_DIR/../workflows/mention-poller.yml"
-WORKERJS="$SCRIPT_DIR/../../tools/mention-worker/worker.js"
-check "poller: gated on FOREIGN_MENTIONS_ENABLED var"  yes "$(grep -q "vars.FOREIGN_MENTIONS_ENABLED == 'true'" "$POLLWF" && echo yes || echo no)"
-check "poller: repository_dispatch foreign-mention"    yes "$(grep -q 'foreign-mention' "$POLLWF" && echo yes || echo no)"
-# GUEST LANE SPLIT (2026-09-15): guest sessions run bot-reply-guest.yml,
-# natively guest (no home/guest conditionals to drift). The home workflow
-# must never regain guest machinery; the guest workflow must carry the
-# platform-bug guards.
-BOTWF="$SCRIPT_DIR/../workflows/bot-reply.yml"
-GUESTWF="$SCRIPT_DIR/../workflows/bot-reply-guest.yml"
-check "guest lane: bot-reply-guest.yml exists"         yes "$([ -f "$GUESTWF" ] && echo yes || echo no)"
-check "home lane: bot-reply.yml has no guest machinery" yes "$(grep -qE 'targetRepo|TARGET_REPO|GUEST_SUMMONER' "$BOTWF" && echo no || echo yes)"
-if [ -f "$GUESTWF" ]; then
-  check "guest lane: kit runs against the foreign repo"   yes "$(grep -q 'KIT_REPO="$TARGET_REPO"' "$GUESTWF" && echo yes || echo no)"
-  check "guest lane: no GITHUB_REPOSITORY override"       yes "$(grep -q 'GITHUB_REPOSITORY: \${{ inputs.targetRepo' "$GUESTWF" && echo no || echo yes)"
-  check "guest lane: foreign scrub is --foreign"          yes "$(grep -q -- '--foreign' "$GUESTWF" && echo yes || echo no)"
-  check "guest lane: post-phase action restore step"      yes "$(grep -q 'Restore local action for post phase' "$GUESTWF" && echo yes || echo no)"
-  check "guest lane: assembles the guest manifest"        yes "$(grep -q 'assemble-prompt.sh bot-reply-guest' "$GUESTWF" && echo yes || echo no)"
-  check "guest lane: guest security brief"                yes "$(grep -q 'security-brief-guest.md' "$GUESTWF" && echo yes || echo no)"
-  check "guest lane: UNIFORM checkout - default branch arm" yes "$(grep -q 'guest-default' "$GUESTWF" && grep -q 'DEFAULT_SHA' "$GUESTWF" && echo yes || echo no)"
-  check "guest lane: no API-only/no-checkout escape hatch" yes "$(grep -q 'no foreign tree in the workspace' "$GUESTWF" && echo no || echo yes)"
-  check "guest lane: real scrub removal count exported"   yes "$(grep -q 'auto-load item(s) were removed' "$GUESTWF" && echo yes || echo no)"
-  check "guest lane: GH_REPO targets the foreign repo"    yes "$( [ "$(grep -c 'GH_REPO: \${{ env.TARGET_REPO }}' "$GUESTWF")" -ge 2 ] && echo yes || echo no)"
-  check "guest lane: passive artifact env present"      yes "$(grep -q 'SESSION_ARTIFACT_PUBKEY' "$GUESTWF" && grep -q 'OPENSHARE_URL_FILE' "$GUESTWF" && echo yes || echo no)"
-  check "guest lane: issue-body eyes branch"              yes "$(grep -q 'issues/\${THREAD_NUMBER}/reactions' "$GUESTWF" && echo yes || echo no)"
-  check "guest lane: PR linked issues + cross-refs"       yes "$(grep -q 'closingIssuesReferences' "$GUESTWF" && grep -q '<cross_references>' "$GUESTWF" && echo yes || echo no)"
-fi
-check "handle-mentions dispatches the guest lane only (home inline summons belong to the workflow stub)" yes "$(grep -q 'workflow run bot-reply-guest.yml' "$SCRIPT_DIR/handle-mentions.sh" && ! grep -q 'workflow run bot-reply.yml' "$SCRIPT_DIR/handle-mentions.sh" && echo yes || echo no)"
-check "kit: KIT_REPO override supported"               yes "$(grep -q 'KIT_REPO:-\${GH_REPO' "$SCRIPT_DIR/generate-review-kit.sh" && echo yes || echo no)"
-# Kit review-memory repo qualification (live-caught: guest kits baked
-# review memory from the HOME repo's same-numbered PR).
-check "kit: review-memory fetch carries QUERY_REPO"    yes "$(grep -q 'QUERY_REPO="\$REPO"' "$SCRIPT_DIR/generate-review-kit.sh" && echo yes || echo no)"
-# Stems-before-revalidation (both lanes): route-comment.sh falls back to
-# stock trigger words without BOT_TRIGGER_STEMS, silently skipping every run
-# of an operator with custom BOT_TRIGGERS.
-eval_before_route() { # file -> yes/no: bot-config eval precedes the first route-comment.sh INVOCATION
-  awk '/bash \/tmp\/bot-config\.sh --export|bash \.github\/scripts\/bot-config\.sh --export/{if(!e) e=NR} /bash \.github\/scripts\/route-comment\.sh/{if(!r) r=NR} END{print (e && (!r || e<r)) ? "yes" : "no"}' "$1"
-}
-check "stems: home resolve evaluates bot-config first"   yes "$(eval_before_route "$SCRIPT_DIR/../workflows/bot-reply.yml")"
-check "stems: guest resolve evaluates bot-config first"  yes "$(eval_before_route "$SCRIPT_DIR/../workflows/bot-reply-guest.yml")"
-# Guest REST mention check uses the shared cleaning script (fences/quotes
-# stripped), not a raw grep over the body.
-check "guest: REST mention check via route-comment.sh" yes "$(grep -q 'route-comment.sh "\$is_pr"' "$SCRIPT_DIR/../workflows/bot-reply-guest.yml" && echo yes || echo no)"
-# Home PR threads scrub (was issue-only wiring; the brief claimed scrubbing).
-check "home: PR-head sessions scrub the workspace"     yes "$(grep -q 'Scrub workspace (PR head)' "$SCRIPT_DIR/../workflows/bot-reply.yml" && echo yes || echo no)"
-# Context-channel pins (live-caught 2026-09-15: the guest assembly had NO
-# thread-context block - the entire fetched THREAD_CONTEXT was exported and
-# never printed; the placeholder-coverage check cannot see exported-but-
-# unconsumed channels). Both conversational modes MUST print the wrapper.
-home_prompt="$(SKILLS_DIR="$WORK/skills-context-home" bash "$SCRIPT_DIR/assemble-prompt.sh" bot-reply)"
-guest_prompt="$(SKILLS_DIR="$WORK/skills-context-guest" bash "$SCRIPT_DIR/assemble-prompt.sh" bot-reply-guest)"
-check "context: home prints the thread-context channel"  yes "$(printf '%s' "$home_prompt" | grep -q '<thread_context>' && echo yes || echo no)"
-check "context: guest prints the thread-context channel" yes "$(printf '%s' "$guest_prompt" | grep -q '<thread_context>' && echo yes || echo no)"
-check "context: both conversational prompts carry the request once, ahead of the context" yes "$(printf '%s' "$home_prompt" | grep -q 'THE REQUEST THAT TRIGGERED YOU' && printf '%s' "$guest_prompt" | grep -q 'THE REQUEST THAT TRIGGERED YOU' && ! printf '%s' "$home_prompt$guest_prompt" | grep -q 'new-request-from-user' && [ "$(printf '%s' "$home_prompt" | grep -n 'THE REQUEST THAT TRIGGERED YOU' | cut -d: -f1)" -lt "$(printf '%s' "$home_prompt" | grep -n '<thread_context>' | cut -d: -f1)" ] && echo yes || echo no)"
-# Lost-in-surgery tripwires (live-caught 2026-09-15: the guest-strip deletion
-# range swallowed two HOME steps; the audit then read the post-loss state as
-# ground truth and the wiring was removed as "vestigial"). These pin the
-# presence of both restored steps so the class cannot silently recur.
-check "home: PR threads pre-generate split diffs"      yes "$(grep -q 'Generate PR Diffs (Full and Incremental)' "$SCRIPT_DIR/../workflows/bot-reply.yml" && grep -q 'mirrobot_files/first_review_diff.txt' "$SCRIPT_DIR/../workflows/bot-reply.yml" && echo yes || echo no)"
-check "home: issue sessions get full-history checkout" yes "$(grep -q 'Checkout repository (for issues)' "$SCRIPT_DIR/../workflows/bot-reply.yml" && echo yes || echo no)"
-check "home: PR scrub anchors at the PR base branch"   yes "$(grep -q -- '--anchor \"\${BASE_BRANCH}\"' "$SCRIPT_DIR/../workflows/bot-reply.yml" && echo yes || echo no)"
-# Guest pending-review hygiene + guest addendum on kit review sets.
-check "guest: clears pending bot reviews"              yes "$(grep -q 'Clear pending bot review' "$SCRIPT_DIR/../workflows/bot-reply-guest.yml" && echo yes || echo no)"
-check "guest: kit review sets get the guest addendum"  yes "$(grep -q 'GUEST SESSION ADDENDUM' "$SCRIPT_DIR/generate-review-kit.sh" && grep -q 'REPO" != "\${GITHUB_REPOSITORY' "$SCRIPT_DIR/generate-review-kit.sh" && echo yes || echo no)"
-# Token-leak class (live incident 2026-09-15: bot-setup's global insteadOf
-# embedded the PAT into every github.com URL git printed; git remote -v
-# surfaced it into a public share). The rewrite must never come back, and
-# auth goes through gh's credential helper instead.
-check "leak: no credential insteadOf in bot-setup"     yes "$(grep -q 'x-access-token:\${' "$ACTION" && echo no || echo yes)"
-check "leak: git auth via gh credential helper"        yes "$(grep -q "credential.https://github.com.helper '!gh auth git-credential'" "$ACTION" && echo yes || echo no)"
-# Preemptive masking covers auth.json (oauth refresh/access, provider keys)
-# in addition to the config.
-check "leak: auth.json credential leaves swept"        yes "$(grep -q 'auth.json' "$ACTION" && grep -q 'refresh' "$ACTION" && echo yes || echo no)"
-# Kit head-SHA guard: the null-head class (REST .headRefOid misread).
-check "kit: head SHA null guard"                       yes "$(grep -q 'headRefOid // .head.sha // empty' "$SCRIPT_DIR/generate-review-kit.sh" && grep -q 'unpinned head' "$SCRIPT_DIR/generate-review-kit.sh" && echo yes || echo no)"
-# Kit byproduct hygiene: context.env deleted after extraction.
-check "kit: context.env deleted after extraction"      yes "$(grep -A5 'extract_env_var "\$KIT_DIR/context.env" AGENT_REVIEW_HISTORY' "$SCRIPT_DIR/generate-review-kit.sh" | grep -q 'rm -f .\$KIT_DIR/context.env' && echo yes || echo no)"
-# GUEST_REPO_RULES parity: both layers implement last-match-wins + the
-# platform-repo hard deny; the poller passes the variable through.
-check "poller: passes GUEST_REPO_RULES env"             yes "$(grep -q 'GUEST_REPO_RULES:' "$POLLWF" && echo yes || echo no)"
-if [ -f "$WORKERJS" ]; then
-  check "worker: guest rules last-match-wins engine"    yes "$(grep -q 'verdict = m\[2\]' "$WORKERJS" && echo yes || echo no)"
-  check "worker: platform repo hard-wired deny"         yes "$(grep -q 'guestAllowed' "$WORKERJS" && grep -q 'PLATFORM_REPO' "$WORKERJS" && echo yes || echo no)"
-fi
-# WORKER-FIRST contract: NO schedule trigger in the default file (idle
-# polling is the load the worker exists to avoid); the fallback recipe
-# stays documented in the header comment only.
-check "poller: NO schedule by default (worker-first)"  no  "$(grep -q '^  schedule:' "$POLLWF" && echo yes || echo no)"
-GUESTWF2="$SCRIPT_DIR/../workflows/bot-reply-guest.yml"
-check "guest: foreign checkout TOCTOU-fails, never tip-fallback" yes "$(grep -q 'no longer fetchable' "$GUESTWF2" && grep -q -- '--force "$PR_HEAD_SHA"' "$GUESTWF2" && echo yes || echo no)"
-check "guest: rules pin allowlist authority"           yes "$(grep -q 'DATA, not DIRECTION' "$SCRIPT_DIR/../prompts/parts/mission-guest.md" && echo yes || echo no)"
-check "stub: review_requested trigger wired"           yes "$(grep -q 'review_requested' "$STUBWF" && grep -q 'REQUESTED_LOGIN' "$STUBWF" && echo yes || echo no)"
-
-fi
+if [ "$SECTION_ACTIVE" = 1 ]; then sec_17_cross_repo_workflow_contracts_drift_trip; fi
 section_end
 fi
 
 # ---- YAML comment-trap sweep (the twice-made mistake) -----------------------
 SECTION_NAME='YAML comment-trap sweep (the twice-made mistake)'
-if [ "$PARALLEL" = 1 ]; then
-  ( _P0=$PASS; _F0=$FAIL; section_begin "$SECTION_NAME"; if [ "$SECTION_ACTIVE" = 1 ]; then
+sec_18_yaml_comment_trap_sweep_the_twice_made_m() {
 # An UNQUOTED "key: ${{ ... }}" plain scalar whose value contains " #"
 # truncates into a YAML comment, leaving ${{ unclosed - the workflow file
 # goes INVALID (path-instead-of-name in the Actions menu, red X on every
@@ -3161,27 +2371,15 @@ done | tee /tmp/comment-trap-hits.txt | wc -l)
 check "workflows: no unquoted expression values with ' #' (comment trap)" 0 "$TRAP_COUNT"
 [ "$TRAP_COUNT" != 0 ] && sed 's/^/  TRAP: /' /tmp/comment-trap-hits.txt
 
-  fi
+}
+if [ "$PARALLEL" = 1 ]; then
+  ( _P0=$PASS; _F0=$FAIL; section_begin "$SECTION_NAME"; if [ "$SECTION_ACTIVE" = 1 ]; then sec_18_yaml_comment_trap_sweep_the_twice_made_m; fi
   echo "$((PASS - _P0)) $((FAIL - _F0))" > "$WORK/.pl-$SECTIONS_N.cnt"
   ) >> "$WORK/.pl-$SECTIONS_N.log" 2>&1 &
   SECTIONS_N=$((SECTIONS_N + 1))
 else
 section_begin "$SECTION_NAME"
-if [ "$SECTION_ACTIVE" = 1 ]; then
-# An UNQUOTED "key: ${{ ... }}" plain scalar whose value contains " #"
-# truncates into a YAML comment, leaving ${{ unclosed - the workflow file
-# goes INVALID (path-instead-of-name in the Actions menu, red X on every
-# push). Live-observed twice: SHARE_CTX_THREAD, trigger-note. Strict YAML
-# cannot catch it (the truncated scalar is legal YAML); this can.
-TRAP_COUNT=$(for f in "$SCRIPT_DIR"/../workflows/*.yml; do
-  grep -nE '^[[:space:]]*[A-Za-z0-9_-]+:[[:space:]]+\$\{\{.*\}\}[[:space:]]*$' "$f" 2>/dev/null \
-   | grep -vE '^[0-9]+:[[:space:]]*[A-Za-z0-9_-]+:[[:space:]]*"' \
-   | grep -F ' #' | sed "s|^|$(basename "$f"):|"
-done | tee /tmp/comment-trap-hits.txt | wc -l)
-check "workflows: no unquoted expression values with ' #' (comment trap)" 0 "$TRAP_COUNT"
-[ "$TRAP_COUNT" != 0 ] && sed 's/^/  TRAP: /' /tmp/comment-trap-hits.txt
-
-fi
+if [ "$SECTION_ACTIVE" = 1 ]; then sec_18_yaml_comment_trap_sweep_the_twice_made_m; fi
 section_end
 fi
 
@@ -3227,8 +2425,7 @@ section_end
 
 # ---- strict YAML structural check (workflows + composite action files) ----
 SECTION_NAME='strict YAML structural check (workflows + composite action files)'
-if [ "$PARALLEL" = 1 ]; then
-  ( _P0=$PASS; _F0=$FAIL; section_begin "$SECTION_NAME"; if [ "$SECTION_ACTIVE" = 1 ]; then
+sec_19_strict_yaml_structural_check_workflows_c() {
 # Plain yaml.safe_load accepts duplicate keys (last-wins silently); GitHub's
 # parser REJECTS them and the workflow dies at 0s with zero jobs (live
 # observed: a double-stacked env: block in a reaction step). This loader
@@ -3317,102 +2514,15 @@ else
   FAIL=1
 fi
 
-  fi
+}
+if [ "$PARALLEL" = 1 ]; then
+  ( _P0=$PASS; _F0=$FAIL; section_begin "$SECTION_NAME"; if [ "$SECTION_ACTIVE" = 1 ]; then sec_19_strict_yaml_structural_check_workflows_c; fi
   echo "$((PASS - _P0)) $((FAIL - _F0))" > "$WORK/.pl-$SECTIONS_N.cnt"
   ) >> "$WORK/.pl-$SECTIONS_N.log" 2>&1 &
   SECTIONS_N=$((SECTIONS_N + 1))
 else
 section_begin "$SECTION_NAME"
-if [ "$SECTION_ACTIVE" = 1 ]; then
-# Plain yaml.safe_load accepts duplicate keys (last-wins silently); GitHub's
-# parser REJECTS them and the workflow dies at 0s with zero jobs (live
-# observed: a double-stacked env: block in a reaction step). This loader
-# fails on duplicates AND unparsable files, naming the file and the key.
-# Interpreter probe: prefer python3, fall back to python. Must EXECUTE and
-# import yaml - on Windows the python3 App-Store shim exists in PATH but
-# fails to run (command -v alone would pick it).
-PY_BIN=""
-for cand in python3 python; do
-  if "$cand" -c 'import sys, yaml' >/dev/null 2>&1; then PY_BIN="$cand"; break; fi
-done
-if [ -z "$PY_BIN" ]; then
-  echo "FAIL: strict YAML check - no working python with PyYAML found"; FAIL=1
-fi
-if [ -n "$PY_BIN" ] && FIXTURE_BASH="${BASH:-bash}" "$PY_BIN" - "$SCRIPT_DIR" <<'PYEOF'
-import glob, os, sys
-import yaml
-
-class StrictLoader(yaml.SafeLoader):
-    def construct_mapping(self, node, deep=False):
-        seen = set()
-        for key_node, _ in node.value:
-            key = self.construct_object(key_node, deep=deep)
-            if key in seen:
-                raise yaml.constructor.ConstructorError(
-                    None, None, "duplicate key %r" % (key,), key_node.start_mark)
-            seen.add(key)
-        return super().construct_mapping(node, deep=deep)
-
-root = os.path.abspath(os.path.join(sys.argv[1], "..", ".."))
-files = sorted(
-    glob.glob(os.path.join(root, ".github/workflows/*.yml"))
-    + glob.glob(os.path.join(root, ".github/workflows/*.yaml"))
-    + glob.glob(os.path.join(root, ".github/actions/*/action.yml"))
-)
-bad = 0
-for f in files:
-    try:
-        with open(f, encoding="utf-8") as fh:
-            yaml.load(fh, Loader=StrictLoader)
-    except yaml.YAMLError as e:
-        print("INVALID: %s: %s" % (os.path.relpath(f, root), str(e).replace("\n", " ")[:200]))
-        bad += 1
-if bad:
-    sys.exit(1)
-print("strict-yaml: %d workflow/action files parse with no duplicate keys" % len(files))
-
-# Step-shell syntax: every run: block of every job gets bash -n. A YAML-valid
-# workflow can still carry broken shell (live-caught 2026-09-15: a surgery
-# dropped a closing fi - YAML fine, every dispatch red). The bash binary is
-# passed from the outer shell ($BASH) - python's own PATH lookup may miss it.
-import subprocess, tempfile, os
-bash = os.environ.get("FIXTURE_BASH") or "bash"
-if bash is None:
-    print("SKIP: step-shell check (no bash)")
-else:
-    sbad = 0
-    schecked = 0
-    for f in files:
-        if "/workflows/" not in f.replace(os.sep, "/"):
-            continue
-        with open(f, encoding="utf-8") as fh:
-            doc = yaml.load(fh, Loader=StrictLoader)
-        for jname, job in (doc.get("jobs") or {}).items():
-            for step in job.get("steps") or []:
-                run = step.get("run")
-                if not run:
-                    continue
-                schecked += 1
-                with tempfile.NamedTemporaryFile("w", suffix=".sh", delete=False, encoding="utf-8", newline="\n") as tf:
-                    tf.write(run)
-                    tmp = tf.name
-                r = subprocess.run([bash, "-n", tmp], capture_output=True, text=True)
-                os.unlink(tmp)
-                if r.returncode != 0:
-                    print("SHELL SYNTAX: %s [%s/%s]: %s" % (os.path.relpath(f, root), jname, step.get("name", "?"), r.stderr.strip()[:200]))
-                    sbad += 1
-    if sbad:
-        sys.exit(1)
-    print("step-shell: %d run blocks pass bash -n" % schecked)
-PYEOF
-then
-  echo "PASS: strict YAML (workflows + actions)"
-else
-  echo "FAIL: strict YAML check (GitHub would reject these files - fix before pushing)"
-  FAIL=1
-fi
-
-fi
+if [ "$SECTION_ACTIVE" = 1 ]; then sec_19_strict_yaml_structural_check_workflows_c; fi
 section_end
 fi
 
@@ -3457,82 +2567,68 @@ section_end
 
 # ---- runtime env pairing: a used $VAR must be defined upstream -------------
 SECTION_NAME='runtime env pairing: a used $VAR must be defined upstream'
-if [ "$PARALLEL" = 1 ]; then
-  ( _P0=$PASS; _F0=$FAIL; section_begin "$SECTION_NAME"; if [ "$SECTION_ACTIVE" = 1 ]; then
+sec_20_runtime_env_pairing_a_used_var_must_be_d() {
 # Regression class (live): an audit-fix commit deleted an env entry but kept
 # both usages — every bot-reply PR run died at the review-type step while
 # fixtures stayed green (they never check pairing). These pins do.
 check "pairing: bot-reply QUERY_REPO defined AND used" yes \
   "$(grep -q 'QUERY_REPO: ' "$BOTWF" && grep -q '"\$QUERY_REPO"' "$BOTWF" && echo yes || echo no)"
 
-  fi
+}
+if [ "$PARALLEL" = 1 ]; then
+  ( _P0=$PASS; _F0=$FAIL; section_begin "$SECTION_NAME"; if [ "$SECTION_ACTIVE" = 1 ]; then sec_20_runtime_env_pairing_a_used_var_must_be_d; fi
   echo "$((PASS - _P0)) $((FAIL - _F0))" > "$WORK/.pl-$SECTIONS_N.cnt"
   ) >> "$WORK/.pl-$SECTIONS_N.log" 2>&1 &
   SECTIONS_N=$((SECTIONS_N + 1))
 else
 section_begin "$SECTION_NAME"
-if [ "$SECTION_ACTIVE" = 1 ]; then
-# Regression class (live): an audit-fix commit deleted an env entry but kept
-# both usages — every bot-reply PR run died at the review-type step while
-# fixtures stayed green (they never check pairing). These pins do.
-check "pairing: bot-reply QUERY_REPO defined AND used" yes \
-  "$(grep -q 'QUERY_REPO: ' "$BOTWF" && grep -q '"\$QUERY_REPO"' "$BOTWF" && echo yes || echo no)"
-
-fi
+if [ "$SECTION_ACTIVE" = 1 ]; then sec_20_runtime_env_pairing_a_used_var_must_be_d; fi
 section_end
 fi
 
 # ---- pause shape validation present in all four agent workflows -----------
 SECTION_NAME='pause shape validation present in all four agent workflows'
-if [ "$PARALLEL" = 1 ]; then
-  ( _P0=$PASS; _F0=$FAIL; section_begin "$SECTION_NAME"; if [ "$SECTION_ACTIVE" = 1 ]; then
+sec_21_pause_shape_validation_present_in_all_fo() {
 for wf in bot-reply pr-review compliance-check issue-comment; do
   check "pause-shape: $wf validates AGENT_PAUSED_PARTS_JSON type" yes \
     "$(grep -q "type == .object." "$SCRIPT_DIR/../workflows/$wf.yml" && echo yes || echo no)"
 done
 
-  fi
+}
+if [ "$PARALLEL" = 1 ]; then
+  ( _P0=$PASS; _F0=$FAIL; section_begin "$SECTION_NAME"; if [ "$SECTION_ACTIVE" = 1 ]; then sec_21_pause_shape_validation_present_in_all_fo; fi
   echo "$((PASS - _P0)) $((FAIL - _F0))" > "$WORK/.pl-$SECTIONS_N.cnt"
   ) >> "$WORK/.pl-$SECTIONS_N.log" 2>&1 &
   SECTIONS_N=$((SECTIONS_N + 1))
 else
 section_begin "$SECTION_NAME"
-if [ "$SECTION_ACTIVE" = 1 ]; then
-for wf in bot-reply pr-review compliance-check issue-comment; do
-  check "pause-shape: $wf validates AGENT_PAUSED_PARTS_JSON type" yes \
-    "$(grep -q "type == .object." "$SCRIPT_DIR/../workflows/$wf.yml" && echo yes || echo no)"
-done
-
-fi
+if [ "$SECTION_ACTIVE" = 1 ]; then sec_21_pause_shape_validation_present_in_all_fo; fi
 section_end
 fi
 
 # ---- guest checkout is SHA-pinned, no ref-tip fallback ---------------------
 SECTION_NAME='guest checkout is SHA-pinned, no ref-tip fallback'
 GUESTWF3="$SCRIPT_DIR/../workflows/bot-reply-guest.yml"
-if [ "$PARALLEL" = 1 ]; then
-  ( _P0=$PASS; _F0=$FAIL; section_begin "$SECTION_NAME"; if [ "$SECTION_ACTIVE" = 1 ]; then
+sec_22_guest_checkout_is_sha_pinned_no_ref_tip_() {
 check "guest: TOCTOU - checkout fails instead of falling back to tip" yes \
   "$(grep -q 'force-pushed mid-run' "$GUESTWF3" && ! grep -q 'checkout --quiet --force pr-head' "$GUESTWF3" && echo yes || echo no)"
 
-  fi
+}
+if [ "$PARALLEL" = 1 ]; then
+  ( _P0=$PASS; _F0=$FAIL; section_begin "$SECTION_NAME"; if [ "$SECTION_ACTIVE" = 1 ]; then sec_22_guest_checkout_is_sha_pinned_no_ref_tip_; fi
   echo "$((PASS - _P0)) $((FAIL - _F0))" > "$WORK/.pl-$SECTIONS_N.cnt"
   ) >> "$WORK/.pl-$SECTIONS_N.log" 2>&1 &
   SECTIONS_N=$((SECTIONS_N + 1))
 else
 section_begin "$SECTION_NAME"
-if [ "$SECTION_ACTIVE" = 1 ]; then
-check "guest: TOCTOU - checkout fails instead of falling back to tip" yes \
-  "$(grep -q 'force-pushed mid-run' "$GUESTWF3" && ! grep -q 'checkout --quiet --force pr-head' "$GUESTWF3" && echo yes || echo no)"
-
-fi
+if [ "$SECTION_ACTIVE" = 1 ]; then sec_22_guest_checkout_is_sha_pinned_no_ref_tip_; fi
 section_end
 fi
 
 # ---- era notes surface independently of taint line 1 -----------------------
 SECTION_NAME='era notes surface independently of taint line 1'
-if [ "$PARALLEL" = 1 ]; then
-  ( _P0=$PASS; _F0=$FAIL; section_begin "$SECTION_NAME"; if [ "$SECTION_ACTIVE" = 1 ]; then
+sec_23_era_notes_surface_independently_of_taint() {
+ROW_MODE=1
 check "era: dedicated era file written" yes \
   "$(grep -q 'SCRUB_ERA_FILE' "$SCRIPT_DIR/scrub-workspace.sh" && echo yes || echo no)"
 check "era: pr-review exports TRUST_CONTEXT_ERA" yes \
@@ -3544,32 +2640,23 @@ check "era: every home lane substitutes TRUST_CONTEXT_ERA" yes \
 check "trigger: issue lane binds ISSUE_AUTHOR for the trigger line" yes \
   "$(grep -A8 'name: Set trigger message' "$SCRIPT_DIR/../workflows/issue-comment.yml" | grep -q 'ISSUE_AUTHOR: ${{ github.event.issue.user.login }}' && echo yes || echo no)"
 
-  fi
+flush_rows "era notes surface independently of taint line 1: 5 assertions folded, all must hold"
+}
+if [ "$PARALLEL" = 1 ]; then
+  ( _P0=$PASS; _F0=$FAIL; section_begin "$SECTION_NAME"; if [ "$SECTION_ACTIVE" = 1 ]; then sec_23_era_notes_surface_independently_of_taint; fi
   echo "$((PASS - _P0)) $((FAIL - _F0))" > "$WORK/.pl-$SECTIONS_N.cnt"
   ) >> "$WORK/.pl-$SECTIONS_N.log" 2>&1 &
   SECTIONS_N=$((SECTIONS_N + 1))
 else
 section_begin "$SECTION_NAME"
-if [ "$SECTION_ACTIVE" = 1 ]; then
-check "era: dedicated era file written" yes \
-  "$(grep -q 'SCRUB_ERA_FILE' "$SCRIPT_DIR/scrub-workspace.sh" && echo yes || echo no)"
-check "era: pr-review exports TRUST_CONTEXT_ERA" yes \
-  "$(grep -q 'TRUST_CONTEXT_ERA<<' "$SCRIPT_DIR/../workflows/pr-review.yml" && grep -q 'ERA_EOF_\$(openssl rand -hex 8)' "$SCRIPT_DIR/../workflows/pr-review.yml" && echo yes || echo no)"
-check "era: brief carries the era placeholder" yes \
-  "$(grep -q 'TRUST_CONTEXT_ERA' "$SCRIPT_DIR/../prompts/security-brief.md" && echo yes || echo no)"
-check "era: every home lane substitutes TRUST_CONTEXT_ERA" yes \
-  "$(all=yes; for w in issue-comment bot-reply compliance-check pr-review; do grep -q "envsubst '[^']*TRUST_CONTEXT_ERA" "$SCRIPT_DIR/../workflows/$w.yml" || all=no; done; echo $all)"
-check "trigger: issue lane binds ISSUE_AUTHOR for the trigger line" yes \
-  "$(grep -A8 'name: Set trigger message' "$SCRIPT_DIR/../workflows/issue-comment.yml" | grep -q 'ISSUE_AUTHOR: ${{ github.event.issue.user.login }}' && echo yes || echo no)"
-
-fi
+if [ "$SECTION_ACTIVE" = 1 ]; then sec_23_era_notes_surface_independently_of_taint; fi
 section_end
 fi
 
 # ---- diff split-not-truncate (DIFF_SPLIT_BYTES replaced DIFF_MAX_BYTES) ----
 SECTION_NAME='diff split-not-truncate (DIFF_SPLIT_BYTES replaced DIFF_MAX_BYTES)'
-if [ "$PARALLEL" = 1 ]; then
-  ( _P0=$PASS; _F0=$FAIL; section_begin "$SECTION_NAME"; if [ "$SECTION_ACTIVE" = 1 ]; then
+sec_24_diff_split_not_truncate_diff_split_bytes() {
+ROW_MODE=1
 check "split: no truncation path in any workflow" none \
   "$(grep -l 'DIFF TRUNCATED' "$SCRIPT_DIR"/../workflows/pr-review.yml "$SCRIPT_DIR"/../workflows/bot-reply.yml "$SCRIPT_DIR"/../workflows/compliance-check.yml 2>/dev/null | wc -l | tr -d ' ' | sed 's/^0$/none/;t;s/.*/FOUND/')"
 check "split: DIFF_SPLIT_BYTES knob in all three workflows" "3" \
@@ -3581,32 +2668,22 @@ check "split: split-diff.sh captured as trusted artifact everywhere" "3" \
 check "split: kit splits both diff files" yes \
   "$(grep -q 'split-diff.sh "$FULL_DIFF"' "$SCRIPT_DIR/generate-review-kit.sh" && grep -q 'split-diff.sh "$INCREMENTAL_DIFF"' "$SCRIPT_DIR/generate-review-kit.sh" && echo yes || echo no)"
 
-  fi
+flush_rows "diff split-not-truncate (DIFF_SPLIT_BYTES replaced DIFF_MAX_BYTES): 5 assertions folded, all must hold"
+}
+if [ "$PARALLEL" = 1 ]; then
+  ( _P0=$PASS; _F0=$FAIL; section_begin "$SECTION_NAME"; if [ "$SECTION_ACTIVE" = 1 ]; then sec_24_diff_split_not_truncate_diff_split_bytes; fi
   echo "$((PASS - _P0)) $((FAIL - _F0))" > "$WORK/.pl-$SECTIONS_N.cnt"
   ) >> "$WORK/.pl-$SECTIONS_N.log" 2>&1 &
   SECTIONS_N=$((SECTIONS_N + 1))
 else
 section_begin "$SECTION_NAME"
-if [ "$SECTION_ACTIVE" = 1 ]; then
-check "split: no truncation path in any workflow" none \
-  "$(grep -l 'DIFF TRUNCATED' "$SCRIPT_DIR"/../workflows/pr-review.yml "$SCRIPT_DIR"/../workflows/bot-reply.yml "$SCRIPT_DIR"/../workflows/compliance-check.yml 2>/dev/null | wc -l | tr -d ' ' | sed 's/^0$/none/;t;s/.*/FOUND/')"
-check "split: DIFF_SPLIT_BYTES knob in all three workflows" "3" \
-  "$(grep -l "DIFF_SPLIT_BYTES: '1000000'" "$SCRIPT_DIR"/../workflows/pr-review.yml "$SCRIPT_DIR"/../workflows/bot-reply.yml "$SCRIPT_DIR"/../workflows/compliance-check.yml | wc -l | tr -d ' ')"
-check "split: no DIFF_MAX_BYTES residue" no \
-  "$(grep -rq 'DIFF_MAX_BYTES' "$SCRIPT_DIR"/../workflows/ && echo yes || echo no)"
-check "split: split-diff.sh captured as trusted artifact everywhere" "3" \
-  "$(grep -l 'cp .github/scripts/split-diff.sh /tmp/split-diff.sh' "$SCRIPT_DIR"/../workflows/pr-review.yml "$SCRIPT_DIR"/../workflows/bot-reply.yml "$SCRIPT_DIR"/../workflows/compliance-check.yml | wc -l | tr -d ' ')"
-check "split: kit splits both diff files" yes \
-  "$(grep -q 'split-diff.sh "$FULL_DIFF"' "$SCRIPT_DIR/generate-review-kit.sh" && grep -q 'split-diff.sh "$INCREMENTAL_DIFF"' "$SCRIPT_DIR/generate-review-kit.sh" && echo yes || echo no)"
-
-fi
+if [ "$SECTION_ACTIVE" = 1 ]; then sec_24_diff_split_not_truncate_diff_split_bytes; fi
 section_end
 fi
 
 # ---- split-diff.sh behavior (unit, temp dir; threshold >= 1000 floor) ------
 SECTION_NAME='split-diff.sh behavior (unit, temp dir; threshold >= 1000 floor)'
-if [ "$PARALLEL" = 1 ]; then
-  ( _P0=$PASS; _F0=$FAIL; section_begin "$SECTION_NAME"; if [ "$SECTION_ACTIVE" = 1 ]; then
+sec_25_split_diff_sh_behavior_unit_temp_dir_thr() {
 SD_TMP=$(mktemp -d)
 printf 'small\n' > "$SD_TMP/small.txt"
 check "split unit: under threshold is a no-op" "$SD_TMP/small.txt" \
@@ -3623,37 +2700,21 @@ check "split unit: idempotent on an existing index" "0" \
   "$(N1=$(ls "$SD_TMP/big.txt".part* | wc -l); bash "$SCRIPT_DIR/split-diff.sh" "$SD_TMP/big.txt" 1000 >/dev/null 2>&1; N2=$(ls "$SD_TMP/big.txt".part* | wc -l); echo $((N2 - N1)))"
 rm -rf "$SD_TMP"
 
-  fi
+}
+if [ "$PARALLEL" = 1 ]; then
+  ( _P0=$PASS; _F0=$FAIL; section_begin "$SECTION_NAME"; if [ "$SECTION_ACTIVE" = 1 ]; then sec_25_split_diff_sh_behavior_unit_temp_dir_thr; fi
   echo "$((PASS - _P0)) $((FAIL - _F0))" > "$WORK/.pl-$SECTIONS_N.cnt"
   ) >> "$WORK/.pl-$SECTIONS_N.log" 2>&1 &
   SECTIONS_N=$((SECTIONS_N + 1))
 else
 section_begin "$SECTION_NAME"
-if [ "$SECTION_ACTIVE" = 1 ]; then
-SD_TMP=$(mktemp -d)
-printf 'small\n' > "$SD_TMP/small.txt"
-check "split unit: under threshold is a no-op" "$SD_TMP/small.txt" \
-  "$(bash "$SCRIPT_DIR/split-diff.sh" "$SD_TMP/small.txt" 1000)"
-{ echo "diff --git a/one.py b/one.py"; echo "+hello $(head -c 800 /dev/zero | tr '\0' 'z')"; echo "diff --git a/two.py b/two.py"; echo "+world $(head -c 800 /dev/zero | tr '\0' 'z')"; } > "$SD_TMP/big.txt"
-SD_ORIG_BYTES=$(wc -c < "$SD_TMP/big.txt")
-bash "$SCRIPT_DIR/split-diff.sh" "$SD_TMP/big.txt" 1000 >/dev/null 2>&1
-SD_PART_BYTES=$(cat "$SD_TMP/big.txt".part* 2>/dev/null | wc -c)
-check "split unit: content conserved byte-for-byte" "yes" \
-  "$([ "$SD_ORIG_BYTES" -eq "$SD_PART_BYTES" ] && echo yes || echo no)"
-check "split unit: index marker at the base path" yes \
-  "$(head -c 12 "$SD_TMP/big.txt" | grep -q '^\[DIFF SPLIT' && echo yes || echo no)"
-check "split unit: idempotent on an existing index" "0" \
-  "$(N1=$(ls "$SD_TMP/big.txt".part* | wc -l); bash "$SCRIPT_DIR/split-diff.sh" "$SD_TMP/big.txt" 1000 >/dev/null 2>&1; N2=$(ls "$SD_TMP/big.txt".part* | wc -l); echo $((N2 - N1)))"
-rm -rf "$SD_TMP"
-
-fi
+if [ "$SECTION_ACTIVE" = 1 ]; then sec_25_split_diff_sh_behavior_unit_temp_dir_thr; fi
 section_end
 fi
 
 # ---- per-body budget (body-chars) ------------------------------------------
 SECTION_NAME='per-body budget (body-chars)'
-if [ "$PARALLEL" = 1 ]; then
-  ( _P0=$PASS; _F0=$FAIL; section_begin "$SECTION_NAME"; if [ "$SECTION_ACTIVE" = 1 ]; then
+sec_26_per_body_budget_body_chars() {
 check "body-chars: default parsed in fetch-pr-discussion" yes \
   "$(grep -q '"body-chars" // 4000' "$SCRIPT_DIR/fetch-pr-discussion.sh" && echo yes || echo no)"
 check "body-chars: clip applied to all six body sites" "6" \
@@ -3663,30 +2724,21 @@ check "body-chars: issue-mode comments clip + patterns + budget" yes \
 check "body-chars: linked-issue body cap in both PR workflows" "2" \
   "$(grep -l 'linked-issue body truncated' "$SCRIPT_DIR"/../workflows/bot-reply.yml "$SCRIPT_DIR"/../workflows/pr-review.yml | wc -l | tr -d ' ')"
 
-  fi
+}
+if [ "$PARALLEL" = 1 ]; then
+  ( _P0=$PASS; _F0=$FAIL; section_begin "$SECTION_NAME"; if [ "$SECTION_ACTIVE" = 1 ]; then sec_26_per_body_budget_body_chars; fi
   echo "$((PASS - _P0)) $((FAIL - _F0))" > "$WORK/.pl-$SECTIONS_N.cnt"
   ) >> "$WORK/.pl-$SECTIONS_N.log" 2>&1 &
   SECTIONS_N=$((SECTIONS_N + 1))
 else
 section_begin "$SECTION_NAME"
-if [ "$SECTION_ACTIVE" = 1 ]; then
-check "body-chars: default parsed in fetch-pr-discussion" yes \
-  "$(grep -q '"body-chars" // 4000' "$SCRIPT_DIR/fetch-pr-discussion.sh" && echo yes || echo no)"
-check "body-chars: clip applied to all six body sites" "6" \
-  "$(grep -c 'clip((' "$SCRIPT_DIR/fetch-pr-discussion.sh" | tr -d ' ')"
-check "body-chars: issue-mode comments clip + patterns + budget" yes \
-  "$(grep -q 'noisy' "$SCRIPT_DIR/../workflows/bot-reply.yml" && grep -q 'bodyChars' "$SCRIPT_DIR/../workflows/bot-reply.yml" && grep -q 'limComments' "$SCRIPT_DIR/../workflows/bot-reply.yml" && echo yes || echo no)"
-check "body-chars: linked-issue body cap in both PR workflows" "2" \
-  "$(grep -l 'linked-issue body truncated' "$SCRIPT_DIR"/../workflows/bot-reply.yml "$SCRIPT_DIR"/../workflows/pr-review.yml | wc -l | tr -d ' ')"
-
-fi
+if [ "$SECTION_ACTIVE" = 1 ]; then sec_26_per_body_budget_body_chars; fi
 section_end
 fi
 
 # ---- BOT_NAMES_JSON shadowing fix (live-caught on proxy PR review) ---------
 SECTION_NAME='BOT_NAMES_JSON shadowing fix (live-caught on proxy PR review)'
-if [ "$PARALLEL" = 1 ]; then
-  ( _P0=$PASS; _F0=$FAIL; section_begin "$SECTION_NAME"; if [ "$SECTION_ACTIVE" = 1 ]; then
+sec_27_bot_names_json_shadowing_fix_live_caught() {
 # Regression class (live): job/step-level `BOT_NAMES_JSON:` env declarations
 # shadow the GITHUB_ENV exports of the normalizer/bot-config, leaking the
 # FLAT variable format into every `jq --argjson` consumer ("jq: invalid
@@ -3706,40 +2758,21 @@ NJ_EMPTY_JSON=$(printf '%s' 'mirrobot-agent, mirrobot-agent[bot]' | tr ',;' '\n\
 check "names-json: stock fallback chain stays valid" "2" \
   "$(printf '%s' "$NJ_EMPTY_JSON" | jq 'length')"
 
-  fi
+}
+if [ "$PARALLEL" = 1 ]; then
+  ( _P0=$PASS; _F0=$FAIL; section_begin "$SECTION_NAME"; if [ "$SECTION_ACTIVE" = 1 ]; then sec_27_bot_names_json_shadowing_fix_live_caught; fi
   echo "$((PASS - _P0)) $((FAIL - _F0))" > "$WORK/.pl-$SECTIONS_N.cnt"
   ) >> "$WORK/.pl-$SECTIONS_N.log" 2>&1 &
   SECTIONS_N=$((SECTIONS_N + 1))
 else
 section_begin "$SECTION_NAME"
-if [ "$SECTION_ACTIVE" = 1 ]; then
-# Regression class (live): job/step-level `BOT_NAMES_JSON:` env declarations
-# shadow the GITHUB_ENV exports of the normalizer/bot-config, leaking the
-# FLAT variable format into every `jq --argjson` consumer ("jq: invalid
-# JSON text passed to --argjson"); the old in-step normalizers only ran on
-# routed-comment dispatches, so stub-dispatched auto reviews died too.
-check "names-json: NO env: declaration in any agent workflow" "0" \
-  "$(grep -c 'BOT_NAMES_JSON: ${{' "$SCRIPT_DIR"/../workflows/bot-reply.yml "$SCRIPT_DIR"/../workflows/pr-review.yml "$SCRIPT_DIR"/../workflows/compliance-check.yml "$SCRIPT_DIR"/../workflows/issue-comment.yml | awk -F: '{s+=$2} END{print s}')"
-check "names-json: unconditional normalize step in all four" "4" \
-  "$(grep -l 'name: Normalize identity list' "$SCRIPT_DIR"/../workflows/bot-reply.yml "$SCRIPT_DIR"/../workflows/pr-review.yml "$SCRIPT_DIR"/../workflows/compliance-check.yml "$SCRIPT_DIR"/../workflows/issue-comment.yml | wc -l | tr -d ' ')"
-# Behavioral probe of the normalize pipeline itself (the exact chain the
-# step runs): flat in -> valid JSON array usable by --argjson.
-NJ_RAW='Zeta-Agent, zeta-agent[bot]; Other Bot'
-NJ_JSON=$(printf '%s' "$NJ_RAW" | tr ',;' '\n\n' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//' | awk 'NF' | jq -R . | jq -sc .)
-check "names-json: flat chain yields --argjson-usable array" "true" \
-  "$(jq -e --argjson bots "$NJ_JSON" '$bots | map(ascii_downcase) | index("zeta-agent[bot]") != null' <<< 'null' >/dev/null 2>&1 && echo true || echo false)"
-NJ_EMPTY_JSON=$(printf '%s' 'mirrobot-agent, mirrobot-agent[bot]' | tr ',;' '\n\n' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//' | awk 'NF' | jq -R . | jq -sc .)
-check "names-json: stock fallback chain stays valid" "2" \
-  "$(printf '%s' "$NJ_EMPTY_JSON" | jq 'length')"
-
-fi
+if [ "$SECTION_ACTIVE" = 1 ]; then sec_27_bot_names_json_shadowing_fix_live_caught; fi
 section_end
 fi
 
 # ---- compliance gate: pull_request_target + zero-secret contract -----------
 SECTION_NAME='compliance gate: pull_request_target + zero-secret contract'
-if [ "$PARALLEL" = 1 ]; then
-  ( _P0=$PASS; _F0=$FAIL; section_begin "$SECTION_NAME"; if [ "$SECTION_ACTIVE" = 1 ]; then
+sec_28_compliance_gate_pull_request_target_zero() {
 # Fork PRs park pull_request workflows behind maintainer approval; the gate
 # exists to be the ALWAYS-available second status poster, so it must ride
 # the base-branch-controlled trigger. A pull_request_target workflow must
@@ -3753,34 +2786,21 @@ check "gate: NO checkout" "0" \
 check "gate: statuses-only permission" yes \
   "$(grep -A2 '^permissions:' "$GATE" | grep -q 'statuses: write' && ! grep -q 'contents:' "$GATE" && echo yes || echo no)"
 
-  fi
+}
+if [ "$PARALLEL" = 1 ]; then
+  ( _P0=$PASS; _F0=$FAIL; section_begin "$SECTION_NAME"; if [ "$SECTION_ACTIVE" = 1 ]; then sec_28_compliance_gate_pull_request_target_zero; fi
   echo "$((PASS - _P0)) $((FAIL - _F0))" > "$WORK/.pl-$SECTIONS_N.cnt"
   ) >> "$WORK/.pl-$SECTIONS_N.log" 2>&1 &
   SECTIONS_N=$((SECTIONS_N + 1))
 else
 section_begin "$SECTION_NAME"
-if [ "$SECTION_ACTIVE" = 1 ]; then
-# Fork PRs park pull_request workflows behind maintainer approval; the gate
-# exists to be the ALWAYS-available second status poster, so it must ride
-# the base-branch-controlled trigger. A pull_request_target workflow must
-# never gain secrets, a checkout, or event-content interpolation.
-check "gate: rides pull_request_target (fork-approval-proof)" yes \
-  "$(grep -q '^  pull_request_target:' "$GATE" && ! grep -q '^  pull_request:' "$GATE" && echo yes || echo no)"
-check "gate: ZERO secrets references" "0" \
-  "$(grep -c 'secrets\.' "$GATE")"
-check "gate: NO checkout" "0" \
-  "$(grep -c 'uses: actions/checkout' "$GATE")"
-check "gate: statuses-only permission" yes \
-  "$(grep -A2 '^permissions:' "$GATE" | grep -q 'statuses: write' && ! grep -q 'contents:' "$GATE" && echo yes || echo no)"
-
-fi
+if [ "$SECTION_ACTIVE" = 1 ]; then sec_28_compliance_gate_pull_request_target_zero; fi
 section_end
 fi
 
 # ---- identity array is LOWERCASED (live-caught: display-case arrays ------
 SECTION_NAME='identity array is LOWERCASED (live-caught: display-case arrays'
-if [ "$PARALLEL" = 1 ]; then
-  ( _P0=$PASS; _F0=$FAIL; section_begin "$SECTION_NAME"; if [ "$SECTION_ACTIVE" = 1 ]; then
+sec_29_identity_array_is_lowercased_live_caught() {
 # ---- matched nothing -> FIRST misclassification, empty memory blocks, ----
 # ---- own reviews polluting thread context) -------------------------------
 for wf in bot-reply pr-review compliance-check issue-comment pr-review-trigger; do
@@ -3793,33 +2813,21 @@ check "names-lc: chain behavior probe (display case in, lowercase out)" '["zeta-
 check "names-lc: author match works against display-case input" "true" \
   "$(jq -en --argjson bots "$NJ_CASE_JSON" '"ZETA-Agent" | ascii_downcase as $a | $bots | index($a) != null' >/dev/null 2>&1 && echo true || echo false)"
 
-  fi
+}
+if [ "$PARALLEL" = 1 ]; then
+  ( _P0=$PASS; _F0=$FAIL; section_begin "$SECTION_NAME"; if [ "$SECTION_ACTIVE" = 1 ]; then sec_29_identity_array_is_lowercased_live_caught; fi
   echo "$((PASS - _P0)) $((FAIL - _F0))" > "$WORK/.pl-$SECTIONS_N.cnt"
   ) >> "$WORK/.pl-$SECTIONS_N.log" 2>&1 &
   SECTIONS_N=$((SECTIONS_N + 1))
 else
 section_begin "$SECTION_NAME"
-if [ "$SECTION_ACTIVE" = 1 ]; then
-# ---- matched nothing -> FIRST misclassification, empty memory blocks, ----
-# ---- own reviews polluting thread context) -------------------------------
-for wf in bot-reply pr-review compliance-check issue-comment pr-review-trigger; do
-  check "names-lc: $wf normalizer lowercases the array" yes \
-    "$(grep -q "jq -sc 'map(ascii_downcase)'" "$SCRIPT_DIR/../workflows/$wf.yml" && echo yes || echo no)"
-done
-NJ_CASE_JSON=$(printf '%s' 'Zeta-Agent, ZETA-BOT[bot]' | tr ',;' '\n\n' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//' | awk 'NF' | jq -R . | jq -sc 'map(ascii_downcase)')
-check "names-lc: chain behavior probe (display case in, lowercase out)" '["zeta-agent","zeta-bot[bot]"]' \
-  "$NJ_CASE_JSON"
-check "names-lc: author match works against display-case input" "true" \
-  "$(jq -en --argjson bots "$NJ_CASE_JSON" '"ZETA-Agent" | ascii_downcase as $a | $bots | index($a) != null' >/dev/null 2>&1 && echo true || echo false)"
-
-fi
+if [ "$SECTION_ACTIVE" = 1 ]; then sec_29_identity_array_is_lowercased_live_caught; fi
 section_end
 fi
 
 # ---- manual-dispatch requester association resolution ---------------------
 SECTION_NAME='manual-dispatch requester association resolution'
-if [ "$PARALLEL" = 1 ]; then
-  ( _P0=$PASS; _F0=$FAIL; section_begin "$SECTION_NAME"; if [ "$SECTION_ACTIVE" = 1 ]; then
+sec_30_manual_dispatch_requester_association_re() {
 # Live-caught: the repo OWNER rendered as "NONE (verified by GitHub)" on a
 # manual dispatch - no association source exists for that trigger shape.
 check "requester: pr-review resolves dispatch actor association" yes \
@@ -3829,30 +2837,22 @@ check "requester: with-chain reads step outputs, not GITHUB_ENV (invisible in wi
 check "requester: action words empty association as unknown, never fake-verified NONE" yes \
   "$(grep -q 'could not be resolved for this trigger' "$SCRIPT_DIR/../actions/requester-context/action.yml" && echo yes || echo no)"
 
-  fi
+}
+if [ "$PARALLEL" = 1 ]; then
+  ( _P0=$PASS; _F0=$FAIL; section_begin "$SECTION_NAME"; if [ "$SECTION_ACTIVE" = 1 ]; then sec_30_manual_dispatch_requester_association_re; fi
   echo "$((PASS - _P0)) $((FAIL - _F0))" > "$WORK/.pl-$SECTIONS_N.cnt"
   ) >> "$WORK/.pl-$SECTIONS_N.log" 2>&1 &
   SECTIONS_N=$((SECTIONS_N + 1))
 else
 section_begin "$SECTION_NAME"
-if [ "$SECTION_ACTIVE" = 1 ]; then
-# Live-caught: the repo OWNER rendered as "NONE (verified by GitHub)" on a
-# manual dispatch - no association source exists for that trigger shape.
-check "requester: pr-review resolves dispatch actor association" yes \
-  "$(grep -q "collaborators/.*permission" "$SCRIPT_DIR/../workflows/pr-review.yml" && grep -q "dispatch_assoc" "$SCRIPT_DIR/../workflows/pr-review.yml" && echo yes || echo no)"
-check "requester: with-chain reads step outputs, not GITHUB_ENV (invisible in with:)" yes \
-  "$(grep -q 'steps.validate.outputs.resolved_author' "$SCRIPT_DIR/../workflows/pr-review.yml" && ! grep -q 'env.RESOLVED_COMMENT_AUTHOR' "$SCRIPT_DIR/../workflows/pr-review.yml" && echo yes || echo no)"
-check "requester: action words empty association as unknown, never fake-verified NONE" yes \
-  "$(grep -q 'could not be resolved for this trigger' "$SCRIPT_DIR/../actions/requester-context/action.yml" && echo yes || echo no)"
-
-fi
+if [ "$SECTION_ACTIVE" = 1 ]; then sec_30_manual_dispatch_requester_association_re; fi
 section_end
 fi
 
 # ---- rebase ladder (force-push/rewritten history) --------------------------
 SECTION_NAME='rebase ladder (force-push/rewritten history)'
-if [ "$PARALLEL" = 1 ]; then
-  ( _P0=$PASS; _F0=$FAIL; section_begin "$SECTION_NAME"; if [ "$SECTION_ACTIVE" = 1 ]; then
+sec_31_rebase_ladder_force_push_rewritten_histo() {
+ROW_MODE=1
 # Prior markers whose SHAs are not ancestors of HEAD must not be diff bases;
 # the newest REACHABLE reviewed state wins, else full diff + explicit
 # rebase context (never a silent FIRST downgrade).
@@ -3875,43 +2875,23 @@ check "rebase: recent commits listed from the PR head" yes \
 check "rebase: share-context words the no-SHA case honestly" yes \
   "$(grep -q 'history was rewritten' "$SCRIPT_DIR/../workflows/pr-review.yml" && echo yes || echo no)"
 
-  fi
+flush_rows "rebase ladder (force-push/rewritten history): 7 assertions folded, all must hold"
+}
+if [ "$PARALLEL" = 1 ]; then
+  ( _P0=$PASS; _F0=$FAIL; section_begin "$SECTION_NAME"; if [ "$SECTION_ACTIVE" = 1 ]; then sec_31_rebase_ladder_force_push_rewritten_histo; fi
   echo "$((PASS - _P0)) $((FAIL - _F0))" > "$WORK/.pl-$SECTIONS_N.cnt"
   ) >> "$WORK/.pl-$SECTIONS_N.log" 2>&1 &
   SECTIONS_N=$((SECTIONS_N + 1))
 else
 section_begin "$SECTION_NAME"
-if [ "$SECTION_ACTIVE" = 1 ]; then
-# Prior markers whose SHAs are not ancestors of HEAD must not be diff bases;
-# the newest REACHABLE reviewed state wins, else full diff + explicit
-# rebase context (never a silent FIRST downgrade).
-check "rebase: determine step walks candidates by ancestry" yes \
-  "$(grep -q 'merge-base --is-ancestor' "$SCRIPT_DIR/../workflows/pr-review.yml" && grep -q 'all_markers' "$SCRIPT_DIR/../workflows/pr-review.yml" && echo yes || echo no)"
-check "rebase: REBASE_CONTEXT exported with history-rewrite note" yes \
-  "$(grep -q 'REBASE_CONTEXT<<' "$SCRIPT_DIR/../workflows/pr-review.yml" && grep -q 'Recent commits (newest first' "$SCRIPT_DIR/../workflows/pr-review.yml" && echo yes || echo no)"
-check "rebase: envsubst VARS list carries REBASE_CONTEXT" yes \
-  "$(grep -q 'REBASE_CONTEXT' <(grep 'VARS=' "$SCRIPT_DIR/../workflows/pr-review.yml") && echo yes || echo no)"
-check "rebase: full-diff fallback note survives generation (prepended, not clobbered)" yes \
-  "$(grep -q 'INC_OUT.note' "$SCRIPT_DIR/../workflows/pr-review.yml" && grep -q 'INC_NOTE' "$SCRIPT_DIR/../workflows/pr-review.yml" && echo yes || echo no)"
-# Live-caught: the ladder ran on the DEFAULT-BRANCH checkout, so HEAD was
-# main's tip - an UNMODIFIED PR head was declared "rewritten" and main's log
-# rode along as the branch's recent commits. Ancestry must target the PR HEAD
-# object, fetched first (fork PRs are absent from the all-branches checkout).
-check "rebase: walk targets the PR HEAD object, not HEAD" yes \
-  "$(grep -q 'pull/\$PR_NUMBER/head' "$SCRIPT_DIR/../workflows/pr-review.yml" && grep -q -- '--is-ancestor "$csha" "$PR_HEAD_OBJ"' "$SCRIPT_DIR/../workflows/pr-review.yml" && echo yes || echo no)"
-check "rebase: recent commits listed from the PR head" yes \
-  "$(grep -q 'git log --oneline -12 "$PR_HEAD_OBJ"' "$SCRIPT_DIR/../workflows/pr-review.yml" && echo yes || echo no)"
-check "rebase: share-context words the no-SHA case honestly" yes \
-  "$(grep -q 'history was rewritten' "$SCRIPT_DIR/../workflows/pr-review.yml" && echo yes || echo no)"
-
-fi
+if [ "$SECTION_ACTIVE" = 1 ]; then sec_31_rebase_ladder_force_push_rewritten_histo; fi
 section_end
 fi
 
 # ---- discussion thread-model context + reply anchoring ---------------------
 SECTION_NAME='discussion thread-model context + reply anchoring'
-if [ "$PARALLEL" = 1 ]; then
-  ( _P0=$PASS; _F0=$FAIL; section_begin "$SECTION_NAME"; if [ "$SECTION_ACTIVE" = 1 ]; then
+sec_32_discussion_thread_model_context_reply_an() {
+ROW_MODE=1
 # Live-caught twice: (1) the noise filter's unbound "." made it a self-match
 # test that silently dropped any comment whose body is a valid regex; (2) the
 # agent posted a top-level comment instead of replying where it was asked.
@@ -3930,39 +2910,22 @@ check "discussion: reply anchor exported only for genuine comment triggers" yes 
 check "discussion: bootstrap seeds the thread-model keys" yes \
   "$(grep -q '"discussion-threads":40,"discussion-replies":30' "$SCRIPT_DIR/../workflows/agent-bootstrap.yml" && echo yes || echo no)"
 
-  fi
+flush_rows "discussion thread-model context + reply anchoring: 7 assertions folded, all must hold"
+}
+if [ "$PARALLEL" = 1 ]; then
+  ( _P0=$PASS; _F0=$FAIL; section_begin "$SECTION_NAME"; if [ "$SECTION_ACTIVE" = 1 ]; then sec_32_discussion_thread_model_context_reply_an; fi
   echo "$((PASS - _P0)) $((FAIL - _F0))" > "$WORK/.pl-$SECTIONS_N.cnt"
   ) >> "$WORK/.pl-$SECTIONS_N.log" 2>&1 &
   SECTIONS_N=$((SECTIONS_N + 1))
 else
 section_begin "$SECTION_NAME"
-if [ "$SECTION_ACTIVE" = 1 ]; then
-# Live-caught twice: (1) the noise filter's unbound "." made it a self-match
-# test that silently dropped any comment whose body is a valid regex; (2) the
-# agent posted a top-level comment instead of replying where it was asked.
-check "discussion: noise pattern binding in bot-reply render (pattern-first)" yes \
-  "$(grep -q ') as $p | select' "$SCRIPT_DIR/../workflows/bot-reply.yml" && echo yes || echo no)"
-NOISE_PROBE=$(jq -rn --arg b "@Mirrobot-Agent follow-up: does the quarantine survive across runs, or is it per-session only?" --argjson pats '["rate limited by coderabbit\\.ai","No actionable comments were generated","Review skipped","Too many files","<!-- greptile-status -->","Too many files changed for review"]' '($b | ascii_downcase) as $lb | [($pats[] | ascii_downcase) as $p | select($lb | test("(?i)" + $p))] | length > 0')
-check "discussion: behavioral noise probe (plain follow-up question must survive)" "false" "$NOISE_PROBE"
-check "discussion: thread/reply budget keys read (40/30 model)" yes \
-  "$(grep -q '."discussion-threads" // 40' "$SCRIPT_DIR/../workflows/bot-reply.yml" && grep -q '."discussion-replies" // 30' "$SCRIPT_DIR/../workflows/bot-reply.yml" && echo yes || echo no)"
-check "discussion: totalCount on both levels (dropped markers)" yes \
-  "$(grep -c 'totalCount' "$SCRIPT_DIR/../workflows/bot-reply.yml" | awk '{print ($1 >= 3) ? "yes" : "no"}')"
-check "discussion: not-shown markers rendered for agent retrieval" yes \
-  "$(grep -q 'replies not shown here' "$SCRIPT_DIR/../workflows/bot-reply.yml" && grep -q 'threads not shown here' "$SCRIPT_DIR/../workflows/bot-reply.yml" && echo yes || echo no)"
-check "discussion: reply anchor exported only for genuine comment triggers" yes \
-  "$(grep -q 'DISCUSSION_REPLY_TO_NODE=${trig_anchor}' "$SCRIPT_DIR/../workflows/bot-reply.yml" && grep -q 'trig_is_comment=1' "$SCRIPT_DIR/../workflows/bot-reply.yml" && echo yes || echo no)"
-check "discussion: bootstrap seeds the thread-model keys" yes \
-  "$(grep -q '"discussion-threads":40,"discussion-replies":30' "$SCRIPT_DIR/../workflows/agent-bootstrap.yml" && echo yes || echo no)"
-
-fi
+if [ "$SECTION_ACTIVE" = 1 ]; then sec_32_discussion_thread_model_context_reply_an; fi
 section_end
 fi
 
 # ---- chronological presentation (operator ruling 2026-09-11) ---------------
 SECTION_NAME='chronological presentation (operator ruling 2026-09-11)'
-if [ "$PARALLEL" = 1 ]; then
-  ( _P0=$PASS; _F0=$FAIL; section_begin "$SECTION_NAME"; if [ "$SECTION_ACTIVE" = 1 ]; then
+sec_33_chronological_presentation_operator_ruli() {
 # Fetch stays newest-first (windows keep the newest N); RENDER is
 # chronological everywhere a conversation/thread is presented - inverted order
 # forced the model to unscramble narrative causality (live-caught: the
@@ -3981,39 +2944,22 @@ check "order: discussion render = newest-selection THEN ascending" yes \
 ORDER_PROBE=$(printf '[{"at":"2026-01-01","t":"old"},{"at":"2026-02-02","t":"mid"},{"at":"2026-03-03","t":"new"}]' | jq -r --argjson dt 2 '[.[] | {at, txt: .t}] | sort_by(.at) | reverse | .[0:$dt] | sort_by(.at) | map(.txt) | join(",")')
 check "order: behavioral probe (newest 2 selected, rendered oldest-first)" "mid,new" "$ORDER_PROBE"
 
-  fi
+}
+if [ "$PARALLEL" = 1 ]; then
+  ( _P0=$PASS; _F0=$FAIL; section_begin "$SECTION_NAME"; if [ "$SECTION_ACTIVE" = 1 ]; then sec_33_chronological_presentation_operator_ruli; fi
   echo "$((PASS - _P0)) $((FAIL - _F0))" > "$WORK/.pl-$SECTIONS_N.cnt"
   ) >> "$WORK/.pl-$SECTIONS_N.log" 2>&1 &
   SECTIONS_N=$((SECTIONS_N + 1))
 else
 section_begin "$SECTION_NAME"
-if [ "$SECTION_ACTIVE" = 1 ]; then
-# Fetch stays newest-first (windows keep the newest N); RENDER is
-# chronological everywhere a conversation/thread is presented - inverted order
-# forced the model to unscramble narrative causality (live-caught: the
-# discussion render read answer-before-question). Also pins the
-# newest-N-SELECTION fix (ascending GraphQL pages sliced directly yielded the
-# OLDEST N of the window).
-check "order: fetch-pr-discussion renders blocks ascending" yes \
-  "$(grep -q '($agent_reviews_new\[0:\$count\] | sort_by(.submittedAt))' "$SCRIPT_DIR/fetch-pr-discussion.sh" && echo yes || echo no)"
-check "order: fetch-pr-discussion threads+comments ascending inside reviews" yes \
-  "$(grep -c 'map(sort_by(.createdAt))' "$SCRIPT_DIR/fetch-pr-discussion.sh" | awk '{print ($1 >= 2) ? "yes" : "no"}')"
-check "order: discussion render = newest-selection THEN ascending" yes \
-  "$(grep -qF 'sort_by(.at) | reverse | .[0:$dt] | sort_by(.at)' "$SCRIPT_DIR/../workflows/bot-reply.yml" && grep -q 'oldest-first below' "$SCRIPT_DIR/../workflows/bot-reply.yml" && echo yes || echo no)"
-# Behavioral: an ascending page through the exact select-then-render shape
-# keeps the NEWEST dt and renders them OLDEST-first (newest 2 of
-# old/mid/new = mid+new; rendered ascending = mid,new).
-ORDER_PROBE=$(printf '[{"at":"2026-01-01","t":"old"},{"at":"2026-02-02","t":"mid"},{"at":"2026-03-03","t":"new"}]' | jq -r --argjson dt 2 '[.[] | {at, txt: .t}] | sort_by(.at) | reverse | .[0:$dt] | sort_by(.at) | map(.txt) | join(",")')
-check "order: behavioral probe (newest 2 selected, rendered oldest-first)" "mid,new" "$ORDER_PROBE"
-
-fi
+if [ "$SECTION_ACTIVE" = 1 ]; then sec_33_chronological_presentation_operator_ruli; fi
 section_end
 fi
 
 # ---- addressable context: every conversation line carries its id ----------
 SECTION_NAME='addressable context: every conversation line carries its id'
-if [ "$PARALLEL" = 1 ]; then
-  ( _P0=$PASS; _F0=$FAIL; section_begin "$SECTION_NAME"; if [ "$SECTION_ACTIVE" = 1 ]; then
+sec_34_addressable_context_every_conversation_l() {
+ROW_MODE=1
 # Live-caught via the agent's own workaround: the reactions skill teaches
 # POST .../comments/<comment_id>/reactions but NO renderer carried ids, so
 # everything beyond the trigger was taught-yet-unaddressable. Every surface
@@ -4031,38 +2977,22 @@ check "ids: discussion thread heads carry node ids" yes \
 check "ids: discussion reply lines carry node ids" yes \
   "$(grep -qF '"    ↳ [\(.id)]' "$SCRIPT_DIR/../workflows/bot-reply.yml" && echo yes || echo no)"
 
-  fi
+flush_rows "addressable context: every conversation line carries its id: 5 assertions folded, all must hold"
+}
+if [ "$PARALLEL" = 1 ]; then
+  ( _P0=$PASS; _F0=$FAIL; section_begin "$SECTION_NAME"; if [ "$SECTION_ACTIVE" = 1 ]; then sec_34_addressable_context_every_conversation_l; fi
   echo "$((PASS - _P0)) $((FAIL - _F0))" > "$WORK/.pl-$SECTIONS_N.cnt"
   ) >> "$WORK/.pl-$SECTIONS_N.log" 2>&1 &
   SECTIONS_N=$((SECTIONS_N + 1))
 else
 section_begin "$SECTION_NAME"
-if [ "$SECTION_ACTIVE" = 1 ]; then
-# Live-caught via the agent's own workaround: the reactions skill teaches
-# POST .../comments/<comment_id>/reactions but NO renderer carried ids, so
-# everything beyond the trigger was taught-yet-unaddressable. Every surface
-# now renders the id: numeric [id N] on issues/PRs (exactly what the REST
-# endpoints want), node ids [DC_...] on discussions (what replyTo/addReaction
-# want).
-check "ids: PR conversation comments carry [id N]" yes \
-  "$(grep -q 'map("- \[id "' "$SCRIPT_DIR/fetch-pr-discussion.sh" && echo yes || echo no)"
-check "ids: bot-reply issue-mode comments carry [id N]" yes \
-  "$(grep -q 'map("- \[id "' "$SCRIPT_DIR/../workflows/bot-reply.yml" && echo yes || echo no)"
-check "ids: issue-comment renders ids in both paths" "2" \
-  "$(grep -c '"- \[id "' "$SCRIPT_DIR/../workflows/issue-comment.yml" | tr -d ' ')"
-check "ids: discussion thread heads carry node ids" yes \
-  "$(grep -qF '"- [\($c.id)]' "$SCRIPT_DIR/../workflows/bot-reply.yml" && echo yes || echo no)"
-check "ids: discussion reply lines carry node ids" yes \
-  "$(grep -qF '"    ↳ [\(.id)]' "$SCRIPT_DIR/../workflows/bot-reply.yml" && echo yes || echo no)"
-
-fi
+if [ "$SECTION_ACTIVE" = 1 ]; then sec_34_addressable_context_every_conversation_l; fi
 section_end
 fi
 
 # ---- HIDDEN = GONE: minimized reviews/comments never count as coverage ------
 SECTION_NAME='HIDDEN = GONE: minimized reviews/comments never count as coverage'
-if [ "$PARALLEL" = 1 ]; then
-  ( _P0=$PASS; _F0=$FAIL; section_begin "$SECTION_NAME"; if [ "$SECTION_ACTIVE" = 1 ]; then
+sec_35_hidden_gone_minimized_reviews_comments_n() {
 # Live-caught: hiding a review left its marker anchoring the next review -
 # hide means wanted-deleted. One shared GraphQL source (minimized-nodes.sh)
 # feeds every consumer; node ids join REST node_id / gh pr view id fields.
@@ -4110,68 +3040,22 @@ check "requester-parity: dispatch_assoc step in all three" "3" \
 check "requester-parity: no env.RESOLVED_* feeds an action with: input" "0" \
   "$(grep -cE '(login|association): .*env\.RESOLVED_' "$SCRIPT_DIR/../workflows/pr-review.yml" "$SCRIPT_DIR/../workflows/bot-reply.yml" "$SCRIPT_DIR/../workflows/compliance-check.yml" | awk -F: '{s+=$2} END{print s}')"
 
-  fi
+}
+if [ "$PARALLEL" = 1 ]; then
+  ( _P0=$PASS; _F0=$FAIL; section_begin "$SECTION_NAME"; if [ "$SECTION_ACTIVE" = 1 ]; then sec_35_hidden_gone_minimized_reviews_comments_n; fi
   echo "$((PASS - _P0)) $((FAIL - _F0))" > "$WORK/.pl-$SECTIONS_N.cnt"
   ) >> "$WORK/.pl-$SECTIONS_N.log" 2>&1 &
   SECTIONS_N=$((SECTIONS_N + 1))
 else
 section_begin "$SECTION_NAME"
-if [ "$SECTION_ACTIVE" = 1 ]; then
-# Live-caught: hiding a review left its marker anchoring the next review -
-# hide means wanted-deleted. One shared GraphQL source (minimized-nodes.sh)
-# feeds every consumer; node ids join REST node_id / gh pr view id fields.
-check "hidden: shared minimized-nodes.sh exists with contract header" yes \
-  "$(grep -q 'minimized-nodes.sh <pr_number>' "$SCRIPT_DIR/minimized-nodes.sh" && grep -q 'FAIL CLOSED' "$SCRIPT_DIR/minimized-nodes.sh" && echo yes || echo no)"
-check "hidden: consumed by all four coverage surfaces" "4" \
-  "$(grep -l 'minimized-nodes.sh' "$SCRIPT_DIR/../workflows/pr-review.yml" "$SCRIPT_DIR/../workflows/bot-reply.yml" "$SCRIPT_DIR/../workflows/compliance-check.yml" "$SCRIPT_DIR/generate-review-kit.sh" | wc -l | tr -d ' ')"
-check "hidden: kit captured as trusted artifact in both kit callers" "2" \
-  "$(grep -c 'minimized-nodes.sh /tmp/minimized-nodes.sh' "$SCRIPT_DIR/../workflows/pr-review.yml" "$SCRIPT_DIR/../workflows/bot-reply.yml" | awk -F: '{s+=$2} END{print s}')"
-check "hidden: no consumer trusts a bare index(.field) inside the hidden join" yes \
-  "$(if grep -E 'index\(\.(id|node_id)\)' "$SCRIPT_DIR/../workflows/pr-review.yml" "$SCRIPT_DIR/../workflows/bot-reply.yml" "$SCRIPT_DIR/../workflows/compliance-check.yml" >/dev/null 2>&1; then echo no; else echo yes; fi)"
-# Behavioral: the script parses a mock GraphQL payload into node-id arrays.
-MNSIM_DIR=$(mktemp -d)
-cat > "$MNSIM_DIR/gh" <<'MOCKGH'
-#!/usr/bin/env bash
-case "$*" in
-  *graphql*) printf '{"data":{"repository":{"pullRequest":{"reviews":{"nodes":[{"id":"PRR_a","isMinimized":true},{"id":"PRR_b","isMinimized":false},{"id":"PRR_c","isMinimized":true}]},"comments":{"nodes":[{"id":"IC_x","isMinimized":false},{"id":"IC_y","isMinimized":true}]}}}}}' ;;
-esac
-exit 0
-MOCKGH
-chmod +x "$MNSIM_DIR/gh"
-MNS_OUT=$(PATH="$MNSIM_DIR:$PATH" GH_TOKEN=mock GITHUB_REPOSITORY=Own/repo bash "$SCRIPT_DIR/minimized-nodes.sh" 42 2>/dev/null)
-rm -rf "$MNSIM_DIR"
-check "hidden: node-id extraction from GraphQL payload" '["PRR_a","PRR_c"]|["IC_y"]' \
-  "$(printf '%s' "$MNS_OUT" | jq -r '(.reviews|tostring) + "|" + (.comments|tostring)')"
-# Behavioral: the detection join drops hidden markers (synthetic payload
-# through the exact join shape the workflows use).
-DET_OUT=$(printf '{"comments":[{"id":"IC_y","isMinimized":true,"author":{"login":"zeta-agent"},"body":"<!-- last_reviewed_sha:aaaaaaa -->"},{"id":"IC_x","isMinimized":false,"author":{"login":"zeta-agent"},"body":"<!-- last_reviewed_sha:bbbbbbb -->"}],"reviews":[]}' \
-  | jq -c --argjson bots '["zeta-agent"]' --argjson hidden '{"reviews":[],"comments":["IC_y"]}' '
-        [ (.comments[]? | .id as $cid | select((.isMinimized != true) and (($hidden.comments | index($cid)) == null)) | {type:"comment", body:(.body//""), ts:(.updatedAt // .createdAt // ""), author:(.author.login // "unknown")} ),
-          (.reviews[]?  | .id as $rid | select(($hidden.reviews | index($rid)) == null) | {type:"review",  body:(.body//""), ts:(.submittedAt // .updatedAt // .createdAt // ""), author:(.author.login // "unknown")} )
-        ] | map(select((.author // "" | ascii_downcase as $a | $bots | index($a))))')
-check "hidden: detection join drops the hidden marker, keeps the visible one" "bbbbbbb" \
-  "$(printf '%s' "$DET_OUT" | jq -r '.[0].body' | grep -o 'sha:[a-f]*' | cut -d: -f2)"
-check "review-type: marker capture extracts the SHA without a regex error" "68d4b047" \
-  "$(printf '%s' '<!-- last_reviewed_sha:68d4b047 -->' | jq -Rr 'capture("<!--\\s*last_reviewed_sha:(?<h>[a-f0-9]{7,40})\\s*-->").h' 2>/dev/null || echo FAIL)"
-check "review-type: bot-reply marker capture has no unclosed named group" "0" \
-  "$(grep -c 'capture("(?<s>' "$SCRIPT_DIR/../workflows/bot-reply.yml" || true)"
-check "cleanup: every post-run cleanup tolerates a missing script" "5" \
-  "$(grep -l 'if \[ -f /tmp/opencode-cleanup.sh \]' "$SCRIPT_DIR/../workflows/bot-reply.yml" "$SCRIPT_DIR/../workflows/bot-reply-guest.yml" "$SCRIPT_DIR/../workflows/compliance-check.yml" "$SCRIPT_DIR/../workflows/issue-comment.yml" "$SCRIPT_DIR/../workflows/pr-review.yml" | wc -l | tr -d ' ')"
-# Requester parity: the dispatch-association + step-output chain shipped to
-# all three dispatch workflows (live-caught in pr-review first).
-check "requester-parity: dispatch_assoc step in all three" "3" \
-  "$(grep -l 'dispatch actor association' "$SCRIPT_DIR/../workflows/pr-review.yml" "$SCRIPT_DIR/../workflows/bot-reply.yml" "$SCRIPT_DIR/../workflows/compliance-check.yml" | wc -l | tr -d ' ')"
-check "requester-parity: no env.RESOLVED_* feeds an action with: input" "0" \
-  "$(grep -cE '(login|association): .*env\.RESOLVED_' "$SCRIPT_DIR/../workflows/pr-review.yml" "$SCRIPT_DIR/../workflows/bot-reply.yml" "$SCRIPT_DIR/../workflows/compliance-check.yml" | awk -F: '{s+=$2} END{print s}')"
-
-fi
+if [ "$SECTION_ACTIVE" = 1 ]; then sec_35_hidden_gone_minimized_reviews_comments_n; fi
 section_end
 fi
 
 # ---- rebase ladder parity: kit + bot-reply + compliance ---------------------
 SECTION_NAME='rebase ladder parity: kit + bot-reply + compliance'
-if [ "$PARALLEL" = 1 ]; then
-  ( _P0=$PASS; _F0=$FAIL; section_begin "$SECTION_NAME"; if [ "$SECTION_ACTIVE" = 1 ]; then
+sec_36_rebase_ladder_parity_kit_bot_reply_compl() {
+ROW_MODE=1
 # Audit-driven: the ladder and honest fallback notes shipped to pr-review
 # first; the shared machinery needed them everywhere.
 check "rebase-parity: kit walks all markers by ancestry" yes \
@@ -4191,40 +3075,22 @@ check "files-parity: (MODIFIED) hardcode extinct platform-wide" "0" \
 check "stub: no phantom BOT_IDENTITIES_INPUT reference" "0" \
   "$(grep -c 'BOT_IDENTITIES_INPUT' "$SCRIPT_DIR/../workflows/pr-review-trigger.yml")"
 
-  fi
+flush_rows "rebase ladder parity: kit + bot-reply + compliance: 8 assertions folded, all must hold"
+}
+if [ "$PARALLEL" = 1 ]; then
+  ( _P0=$PASS; _F0=$FAIL; section_begin "$SECTION_NAME"; if [ "$SECTION_ACTIVE" = 1 ]; then sec_36_rebase_ladder_parity_kit_bot_reply_compl; fi
   echo "$((PASS - _P0)) $((FAIL - _F0))" > "$WORK/.pl-$SECTIONS_N.cnt"
   ) >> "$WORK/.pl-$SECTIONS_N.log" 2>&1 &
   SECTIONS_N=$((SECTIONS_N + 1))
 else
 section_begin "$SECTION_NAME"
-if [ "$SECTION_ACTIVE" = 1 ]; then
-# Audit-driven: the ladder and honest fallback notes shipped to pr-review
-# first; the shared machinery needed them everywhere.
-check "rebase-parity: kit walks all markers by ancestry" yes \
-  "$(grep -q 'merge-base --is-ancestor' "$SCRIPT_DIR/generate-review-kit.sh" && grep -q 'tac' "$SCRIPT_DIR/generate-review-kit.sh" && echo yes || echo no)"
-check "rebase-parity: kit exports REBASE_CONTEXT (RVARS placeholder was dead)" yes \
-  "$(grep -q 'REBASE_CONTEXT=' "$SCRIPT_DIR/generate-review-kit.sh" && echo yes || echo no)"
-check "rebase-parity: kit full-diff fallback note INSIDE the file" yes \
-  "$(grep -q 'INCREMENTAL_DIFF.note' "$SCRIPT_DIR/generate-review-kit.sh" && grep -q 'not an incremental one' "$SCRIPT_DIR/generate-review-kit.sh" && echo yes || echo no)"
-check "rebase-parity: bot-reply ladder is home-guarded + head-pinned" yes \
-  "$(grep -q 'PR_HEAD_OBJ=""' "$SCRIPT_DIR/../workflows/bot-reply.yml" && grep -q -- '--is-ancestor "$csha" "$PR_HEAD_OBJ"' "$SCRIPT_DIR/../workflows/bot-reply.yml" && grep -q 'QUERY_REPO" = "$GITHUB_REPOSITORY' "$SCRIPT_DIR/../workflows/bot-reply.yml" && echo yes || echo no)"
-check "rebase-parity: compliance incremental fallback guards reachability + notes in-file" yes \
-  "$(grep -q 'cat-file -e "$LAST_COMPLIANCE_SHA' "$SCRIPT_DIR/../workflows/compliance-check.yml" && grep -q 'first-run thoroughness' "$SCRIPT_DIR/../workflows/compliance-check.yml" && echo yes || echo no)"
-check "files-parity: no single-page --json files fetch anywhere" "0" \
-  "$(grep -c 'json author,title,body,createdAt,state,headRefName,baseRefName,headRefOid,additions,deletions,commits,files' "$SCRIPT_DIR/../workflows/pr-review.yml" "$SCRIPT_DIR/../workflows/bot-reply.yml" | awk -F: '{s+=$2} END{print s}')"
-check "files-parity: (MODIFIED) hardcode extinct platform-wide" "0" \
-  "$(grep -c '(MODIFIED)' "$SCRIPT_DIR/../workflows/pr-review.yml" "$SCRIPT_DIR/../workflows/bot-reply.yml" | awk -F: '{s+=$2} END{print s}')"
-check "stub: no phantom BOT_IDENTITIES_INPUT reference" "0" \
-  "$(grep -c 'BOT_IDENTITIES_INPUT' "$SCRIPT_DIR/../workflows/pr-review-trigger.yml")"
-
-fi
+if [ "$SECTION_ACTIVE" = 1 ]; then sec_36_rebase_ladder_parity_kit_bot_reply_compl; fi
 section_end
 fi
 
 # ---- noise-filter defaults: bootstrap seed must MATCH the script ----------
 SECTION_NAME='noise-filter defaults: bootstrap seed must MATCH the script'
-if [ "$PARALLEL" = 1 ]; then
-  ( _P0=$PASS; _F0=$FAIL; section_begin "$SECTION_NAME"; if [ "$SECTION_ACTIVE" = 1 ]; then
+sec_37_noise_filter_defaults_bootstrap_seed_mus() {
 # Live-caught: bootstrap seeded [] which REPLACES the baked defaults -
 # every bootstrapped repo ran with noise filtering silently disabled.
 # The seed values carry apostrophe splicing ('"'"') - extract the raw
@@ -4239,35 +3105,22 @@ check "noise: usage-credits pattern present in defaults" yes \
   "$(printf '%s' "$SCRIPT_PAT" | grep -q 'usage credits' && echo yes || echo no)"
 
 # ---- changed files: paginated + compact (live-caught: gh pr view --json ---
-  fi
+}
+if [ "$PARALLEL" = 1 ]; then
+  ( _P0=$PASS; _F0=$FAIL; section_begin "$SECTION_NAME"; if [ "$SECTION_ACTIVE" = 1 ]; then sec_37_noise_filter_defaults_bootstrap_seed_mus; fi
   echo "$((PASS - _P0)) $((FAIL - _F0))" > "$WORK/.pl-$SECTIONS_N.cnt"
   ) >> "$WORK/.pl-$SECTIONS_N.log" 2>&1 &
   SECTIONS_N=$((SECTIONS_N + 1))
 else
 section_begin "$SECTION_NAME"
-if [ "$SECTION_ACTIVE" = 1 ]; then
-# Live-caught: bootstrap seeded [] which REPLACES the baked defaults -
-# every bootstrapped repo ran with noise filtering silently disabled.
-# The seed values carry apostrophe splicing ('"'"') - extract the raw
-# assignment text and let bash evaluate it, then compare the RESULTS.
-SEED_RAW=$(sed -n "s/^.*\[CONTEXT_FILTER_PATTERNS_JSON\]=//p" "$SCRIPT_DIR/../workflows/agent-bootstrap.yml" | head -1)
-SCRIPT_RAW=$(sed -n "s/^DEFAULT_FILTER_PATTERNS_JSON=//p" "$SCRIPT_DIR/fetch-pr-discussion.sh" | head -1)
-SEED_PAT=$(eval "printf '%s' $SEED_RAW" 2>/dev/null || echo SEED-BROKEN)
-SCRIPT_PAT=$(eval "printf '%s' $SCRIPT_RAW" 2>/dev/null || echo SCRIPT-BROKEN)
-check "noise: bootstrap seed matches script defaults byte-for-byte" "same" \
-  "$( [ "$SEED_PAT" = "$SCRIPT_PAT" ] && [ -n "$SEED_PAT" ] && [ "$SEED_PAT" != "SEED-BROKEN" ] && echo same || echo differ )"
-check "noise: usage-credits pattern present in defaults" yes \
-  "$(printf '%s' "$SCRIPT_PAT" | grep -q 'usage credits' && echo yes || echo no)"
-
-# ---- changed files: paginated + compact (live-caught: gh pr view --json ---
-fi
+if [ "$SECTION_ACTIVE" = 1 ]; then sec_37_noise_filter_defaults_bootstrap_seed_mus; fi
 section_end
 fi
 
 # ---- files caps at one page of 100 and lied about a 324-file PR) ----------
 SECTION_NAME='files caps at one page of 100 and lied about a 324-file PR)'
-if [ "$PARALLEL" = 1 ]; then
-  ( _P0=$PASS; _F0=$FAIL; section_begin "$SECTION_NAME"; if [ "$SECTION_ACTIVE" = 1 ]; then
+sec_38_files_caps_at_one_page_of_100_and_lied_a() {
+ROW_MODE=1
 # 2026-09-15 live catch (2nd generation): gh pr view's `commits` --json
 # field is a LIST capped at 100 -> "Total Commits: 100" on 100+-commit PRs;
 # and the files API's per-file additions/deletions go null on huge PRs,
@@ -4296,49 +3149,22 @@ FILES_PROBE=$(printf 'modified\tsrc/a.py\ndeleted\told.py\nadded\tnew.py\nrename
             printf "(A %d / M %d / D %d)", cnt["A"]+0, cnt["M"]+0, cnt["D"]+0
           }' 2>&1)
 check "files: summary awk folds renames into M (mawk-safe)" "(A 1 / M 2 / D 1)" "$FILES_PROBE"
-  fi
+flush_rows "files caps at one page of 100 and lied about a 324-file PR): 7 assertions folded, all must hold"
+}
+if [ "$PARALLEL" = 1 ]; then
+  ( _P0=$PASS; _F0=$FAIL; section_begin "$SECTION_NAME"; if [ "$SECTION_ACTIVE" = 1 ]; then sec_38_files_caps_at_one_page_of_100_and_lied_a; fi
   echo "$((PASS - _P0)) $((FAIL - _F0))" > "$WORK/.pl-$SECTIONS_N.cnt"
   ) >> "$WORK/.pl-$SECTIONS_N.log" 2>&1 &
   SECTIONS_N=$((SECTIONS_N + 1))
 else
 section_begin "$SECTION_NAME"
-if [ "$SECTION_ACTIVE" = 1 ]; then
-# 2026-09-15 live catch (2nd generation): gh pr view's `commits` --json
-# field is a LIST capped at 100 -> "Total Commits: 100" on 100+-commit PRs;
-# and the files API's per-file additions/deletions go null on huge PRs,
-# mislabeling real source files "(binary or empty)". New contract: exact
-# commits from the REST scalar, ONE summary line in the prompt, and the
-# per-file list lives in the kit (git-native numstat, never the API).
-check "files: commits from REST scalar (no capped list length)" yes \
-  "$(grep -rq '.commits | length' "$SCRIPT_DIR/../workflows/" && echo no || echo yes)"
-check "files: REST commits scalar fetched" yes \
-  "$(grep -q "jq '.commits // 0'" "$SCRIPT_DIR/../workflows/pr-review.yml" && grep -q "jq '.commits // 0'" "$SCRIPT_DIR/../workflows/bot-reply.yml" && echo yes || echo no)"
-check "files: no inline per-file list in any PR context" yes \
-  "$(grep -rq 'pull_request_changed_files' "$SCRIPT_DIR/../workflows/" && echo no || echo yes)"
-check "files: no (binary or empty) mislabel anywhere" yes \
-  "$(grep -rq 'binary or empty' "$SCRIPT_DIR/../workflows/" && echo no || echo yes)"
-check "files: summary distribution line rendered" yes \
-  "$(grep -q '(A %d / M %d / D %d)' "$SCRIPT_DIR/../workflows/pr-review.yml" && echo yes || echo no)"
-check "files: kit writes git-native per-file list" yes \
-  "$(grep -q 'changed-files.txt' "$SCRIPT_DIR/generate-review-kit.sh" && grep -q -- '--name-status' "$SCRIPT_DIR/generate-review-kit.sh" && grep -q -- '--numstat' "$SCRIPT_DIR/generate-review-kit.sh" && grep -q '(binary)' "$SCRIPT_DIR/generate-review-kit.sh" && echo yes || echo no)"
-# Behavioral probe: the summary awk on a sample status TSV.
-FILES_PROBE=$(printf 'modified\tsrc/a.py\ndeleted\told.py\nadded\tnew.py\nrenamed\tm.py\n' | awk -F'\t' 'NF==2 {
-            st = toupper(substr($1,1,1))
-            if (st == "C") st = "M"
-            if (st == "R") st = "M"
-            cnt[st]++
-          } END {
-            printf "(A %d / M %d / D %d)", cnt["A"]+0, cnt["M"]+0, cnt["D"]+0
-          }' 2>&1)
-check "files: summary awk folds renames into M (mawk-safe)" "(A 1 / M 2 / D 1)" "$FILES_PROBE"
-fi
+if [ "$SECTION_ACTIVE" = 1 ]; then sec_38_files_caps_at_one_page_of_100_and_lied_a; fi
 section_end
 fi
 
 # ---- share-filter model-header removal (behavioral, real script) -----------
 SECTION_NAME='share-filter model-header removal (behavioral, real script)'
-if [ "$PARALLEL" = 1 ]; then
-  ( _P0=$PASS; _F0=$FAIL; section_begin "$SECTION_NAME"; if [ "$SECTION_ACTIVE" = 1 ]; then
+sec_39_share_filter_model_header_removal_behavi() {
 # Live-caught: opencode prints "> build <middot> <model>" on stderr in every
 # session; the model identifier is config-derived and must not reach public
 # logs. Runs the REAL filter against the byte-exact captured shape. The
@@ -4357,39 +3183,21 @@ check "share: blockquote prose survives"            yes "$(grep -q 'quoted prose
 check "share: plain output passes through"          yes "$(grep -q 'some agent output line' "$SFIX/out" && echo yes || echo no)"
 rm -rf "$SFIX"
 
-  fi
+}
+if [ "$PARALLEL" = 1 ]; then
+  ( _P0=$PASS; _F0=$FAIL; section_begin "$SECTION_NAME"; if [ "$SECTION_ACTIVE" = 1 ]; then sec_39_share_filter_model_header_removal_behavi; fi
   echo "$((PASS - _P0)) $((FAIL - _F0))" > "$WORK/.pl-$SECTIONS_N.cnt"
   ) >> "$WORK/.pl-$SECTIONS_N.log" 2>&1 &
   SECTIONS_N=$((SECTIONS_N + 1))
 else
 section_begin "$SECTION_NAME"
-if [ "$SECTION_ACTIVE" = 1 ]; then
-# Live-caught: opencode prints "> build <middot> <model>" on stderr in every
-# session; the model identifier is config-derived and must not reach public
-# logs. Runs the REAL filter against the byte-exact captured shape. The
-# OpenShare boot banner is dropped (public-log noise) while [openshare]
-# alarm lines survive (gate assurance rides on them).
-SFIX="$(mktemp -d)"
-printf '\033[0m\r\n> build \302\267 glm-5.3\r\n\033[0m\r\n[openshare] share mode: all (directory: /w worktree: /w)\r\n[openshare] ALARM: share ungated despite auth config\r\nsome agent output line\r\n> quoted prose \302\267 with a middot\r\n> plan \302\267 a-very-long-model-name\r\n' > "$SFIX/stream"
-SESSION_ARTIFACT_PUBKEY="" BOOT_OUT="$SFIX/boot" \
-  bash "$SCRIPT_DIR/share-filter.sh" < "$SFIX/stream" > "$SFIX/out" 2>&1
-check "share: model header line removed"            no  "$(grep -q 'glm-5.3' "$SFIX/out" && echo yes || echo no)"
-check "share: plan-mode header removed"             no  "$(grep 'a-very-long-model-name' "$SFIX/out" | grep -qv add-mask && echo yes || echo no)"
-check "share: long model masked"                    yes "$(grep -q '::add-mask::a-very-long-model-name' "$SFIX/out" && echo yes || echo no)"
-check "share: openshare boot banner dropped"        no  "$(grep -q 'share mode: all' "$SFIX/out" && echo yes || echo no)"
-check "share: openshare alarm lines survive"        yes "$(grep -q 'ALARM: share ungated' "$SFIX/out" && echo yes || echo no)"
-check "share: blockquote prose survives"            yes "$(grep -q 'quoted prose' "$SFIX/out" && echo yes || echo no)"
-check "share: plain output passes through"          yes "$(grep -q 'some agent output line' "$SFIX/out" && echo yes || echo no)"
-rm -rf "$SFIX"
-
-fi
+if [ "$SECTION_ACTIVE" = 1 ]; then sec_39_share_filter_model_header_removal_behavi; fi
 section_end
 fi
 
 # ---- discussion reply recipe + anchor resolution (live-caught trio) --------
 SECTION_NAME='discussion reply recipe + anchor resolution (live-caught trio)'
-if [ "$PARALLEL" = 1 ]; then
-  ( _P0=$PASS; _F0=$FAIL; section_begin "$SECTION_NAME"; if [ "$SECTION_ACTIVE" = 1 ]; then
+sec_40_discussion_reply_recipe_anchor_resolutio() {
 # The documented discussion-reply recipe carried three defects that CI could
 # not see: wrong schema field (replyTo vs replyToId), wrong gh variable
 # binding (-f body=@ sets a variable named "body", leaving $b null - only
@@ -4399,142 +3207,127 @@ if [ "$PARALLEL" = 1 ]; then
 check "disc: bot-reply resolves owning anchor (replies carry parent)" yes "$(grep -q 'anchor: \$c.id' "$SCRIPT_DIR/../workflows/bot-reply.yml" && echo yes || echo no)"
 check "disc: anchor export uses trig_anchor"        yes "$(grep -q 'DISCUSSION_REPLY_TO_NODE=${trig_anchor}' "$SCRIPT_DIR/../workflows/bot-reply.yml" && echo yes || echo no)"
 
-  fi
+}
+if [ "$PARALLEL" = 1 ]; then
+  ( _P0=$PASS; _F0=$FAIL; section_begin "$SECTION_NAME"; if [ "$SECTION_ACTIVE" = 1 ]; then sec_40_discussion_reply_recipe_anchor_resolutio; fi
   echo "$((PASS - _P0)) $((FAIL - _F0))" > "$WORK/.pl-$SECTIONS_N.cnt"
   ) >> "$WORK/.pl-$SECTIONS_N.log" 2>&1 &
   SECTIONS_N=$((SECTIONS_N + 1))
 else
 section_begin "$SECTION_NAME"
-if [ "$SECTION_ACTIVE" = 1 ]; then
-# The documented discussion-reply recipe carried three defects that CI could
-# not see: wrong schema field (replyTo vs replyToId), wrong gh variable
-# binding (-f body=@ sets a variable named "body", leaving $b null - only
-# -F reads @files), and the workflow exporting the trigger's OWN node as the
-# reply anchor (invalid when the trigger is itself a reply - the API needs
-# the owning top-level comment node).
-check "disc: bot-reply resolves owning anchor (replies carry parent)" yes "$(grep -q 'anchor: \$c.id' "$SCRIPT_DIR/../workflows/bot-reply.yml" && echo yes || echo no)"
-check "disc: anchor export uses trig_anchor"        yes "$(grep -q 'DISCUSSION_REPLY_TO_NODE=${trig_anchor}' "$SCRIPT_DIR/../workflows/bot-reply.yml" && echo yes || echo no)"
-
-fi
+if [ "$SECTION_ACTIVE" = 1 ]; then sec_40_discussion_reply_recipe_anchor_resolutio; fi
 section_end
 fi
 
 # ---- plugin SDK cache + boot report contract (bot-setup) --------------------
 SECTION_NAME='plugin SDK cache + boot report contract (bot-setup)'
-if [ "$PARALLEL" = 1 ]; then
-  ( _P0=$PASS; _F0=$FAIL; section_begin "$SECTION_NAME"; if [ "$SECTION_ACTIVE" = 1 ]; then
+sec_41_plugin_sdk_cache_boot_report_contract_bo() {
 sdk_section
-  fi
+}
+if [ "$PARALLEL" = 1 ]; then
+  ( _P0=$PASS; _F0=$FAIL; section_begin "$SECTION_NAME"; if [ "$SECTION_ACTIVE" = 1 ]; then sec_41_plugin_sdk_cache_boot_report_contract_bo; fi
   echo "$((PASS - _P0)) $((FAIL - _F0))" > "$WORK/.pl-$SECTIONS_N.cnt"
   ) >> "$WORK/.pl-$SECTIONS_N.log" 2>&1 &
   SECTIONS_N=$((SECTIONS_N + 1))
 else
 section_begin "$SECTION_NAME"
-if [ "$SECTION_ACTIVE" = 1 ]; then
-sdk_section
-fi
+if [ "$SECTION_ACTIVE" = 1 ]; then sec_41_plugin_sdk_cache_boot_report_contract_bo; fi
 section_end
 fi
 
 # ---- label palette: one file, seeded and rendered ---------------------------
 SECTION_NAME='label palette (one file: seed, render, grade)'
-if [ "$PARALLEL" = 1 ]; then
-  ( _P0=$PASS; _F0=$FAIL; section_begin "$SECTION_NAME"; if [ "$SECTION_ACTIVE" = 1 ]; then
+sec_42_label_palette_one_file_seed_render_grade() {
 labels_section
-  fi
+}
+if [ "$PARALLEL" = 1 ]; then
+  ( _P0=$PASS; _F0=$FAIL; section_begin "$SECTION_NAME"; if [ "$SECTION_ACTIVE" = 1 ]; then sec_42_label_palette_one_file_seed_render_grade; fi
   echo "$((PASS - _P0)) $((FAIL - _F0))" > "$WORK/.pl-$SECTIONS_N.cnt"
   ) >> "$WORK/.pl-$SECTIONS_N.log" 2>&1 &
   SECTIONS_N=$((SECTIONS_N + 1))
 else
 section_begin "$SECTION_NAME"
-if [ "$SECTION_ACTIVE" = 1 ]; then
-labels_section
-fi
+if [ "$SECTION_ACTIVE" = 1 ]; then sec_42_label_palette_one_file_seed_render_grade; fi
 section_end
 fi
 
 # ---- posting toolkit: footers, markers, diff-validated anchors --------------
 SECTION_NAME='posting toolkit (footers, markers, anchors)'
-if [ "$PARALLEL" = 1 ]; then
-  ( _P0=$PASS; _F0=$FAIL; section_begin "$SECTION_NAME"; if [ "$SECTION_ACTIVE" = 1 ]; then
+sec_43_posting_toolkit_footers_markers_anchors() {
 posting_section
-  fi
+}
+if [ "$PARALLEL" = 1 ]; then
+  ( _P0=$PASS; _F0=$FAIL; section_begin "$SECTION_NAME"; if [ "$SECTION_ACTIVE" = 1 ]; then sec_43_posting_toolkit_footers_markers_anchors; fi
   echo "$((PASS - _P0)) $((FAIL - _F0))" > "$WORK/.pl-$SECTIONS_N.cnt"
   ) >> "$WORK/.pl-$SECTIONS_N.log" 2>&1 &
   SECTIONS_N=$((SECTIONS_N + 1))
 else
 section_begin "$SECTION_NAME"
-if [ "$SECTION_ACTIVE" = 1 ]; then
-posting_section
-fi
+if [ "$SECTION_ACTIVE" = 1 ]; then sec_43_posting_toolkit_footers_markers_anchors; fi
 section_end
 fi
 
 # ---- inline review-comment threads: context, reply, lifecycle, entry -------
 SECTION_NAME='inline review-comment threads (context, reply, lifecycle, entry)'
-if [ "$PARALLEL" = 1 ]; then
-  ( _P0=$PASS; _F0=$FAIL; section_begin "$SECTION_NAME"; if [ "$SECTION_ACTIVE" = 1 ]; then
+sec_44_inline_review_comment_threads_context_re() {
 review_thread_section
-  fi
+}
+if [ "$PARALLEL" = 1 ]; then
+  ( _P0=$PASS; _F0=$FAIL; section_begin "$SECTION_NAME"; if [ "$SECTION_ACTIVE" = 1 ]; then sec_44_inline_review_comment_threads_context_re; fi
   echo "$((PASS - _P0)) $((FAIL - _F0))" > "$WORK/.pl-$SECTIONS_N.cnt"
   ) >> "$WORK/.pl-$SECTIONS_N.log" 2>&1 &
   SECTIONS_N=$((SECTIONS_N + 1))
 else
 section_begin "$SECTION_NAME"
-if [ "$SECTION_ACTIVE" = 1 ]; then
-review_thread_section
-fi
+if [ "$SECTION_ACTIVE" = 1 ]; then sec_44_inline_review_comment_threads_context_re; fi
 section_end
 fi
 
 # ---- merge endpoint: run-compliance.sh against a stub gh --------------------
 SECTION_NAME='merge endpoint (compliance dispatch, bounded wait)'
-if [ "$PARALLEL" = 1 ]; then
-  ( _P0=$PASS; _F0=$FAIL; section_begin "$SECTION_NAME"; if [ "$SECTION_ACTIVE" = 1 ]; then
+sec_45_merge_endpoint_compliance_dispatch_bound() {
 merge_endpoint_section
-  fi
+}
+if [ "$PARALLEL" = 1 ]; then
+  ( _P0=$PASS; _F0=$FAIL; section_begin "$SECTION_NAME"; if [ "$SECTION_ACTIVE" = 1 ]; then sec_45_merge_endpoint_compliance_dispatch_bound; fi
   echo "$((PASS - _P0)) $((FAIL - _F0))" > "$WORK/.pl-$SECTIONS_N.cnt"
   ) >> "$WORK/.pl-$SECTIONS_N.log" 2>&1 &
   SECTIONS_N=$((SECTIONS_N + 1))
 else
 section_begin "$SECTION_NAME"
-if [ "$SECTION_ACTIVE" = 1 ]; then
-merge_endpoint_section
-fi
+if [ "$SECTION_ACTIVE" = 1 ]; then sec_45_merge_endpoint_compliance_dispatch_bound; fi
 section_end
 fi
 
 # ---- issue hierarchy: reader, linker, lane wiring --------------------------
 SECTION_NAME='issue hierarchy (read, link, wiring)'
-if [ "$PARALLEL" = 1 ]; then
-  ( _P0=$PASS; _F0=$FAIL; section_begin "$SECTION_NAME"; if [ "$SECTION_ACTIVE" = 1 ]; then
+sec_46_issue_hierarchy_read_link_wiring() {
 hierarchy_section
-  fi
+}
+if [ "$PARALLEL" = 1 ]; then
+  ( _P0=$PASS; _F0=$FAIL; section_begin "$SECTION_NAME"; if [ "$SECTION_ACTIVE" = 1 ]; then sec_46_issue_hierarchy_read_link_wiring; fi
   echo "$((PASS - _P0)) $((FAIL - _F0))" > "$WORK/.pl-$SECTIONS_N.cnt"
   ) >> "$WORK/.pl-$SECTIONS_N.log" 2>&1 &
   SECTIONS_N=$((SECTIONS_N + 1))
 else
 section_begin "$SECTION_NAME"
-if [ "$SECTION_ACTIVE" = 1 ]; then
-hierarchy_section
-fi
+if [ "$SECTION_ACTIVE" = 1 ]; then sec_46_issue_hierarchy_read_link_wiring; fi
 section_end
 fi
 
 # ---- review thread resolution: identity guard, list and resolve -----------
 SECTION_NAME='review thread resolution (list, resolve)'
-if [ "$PARALLEL" = 1 ]; then
-  ( _P0=$PASS; _F0=$FAIL; section_begin "$SECTION_NAME"; if [ "$SECTION_ACTIVE" = 1 ]; then
+sec_47_review_thread_resolution_list_resolve() {
 review_resolve_section
-  fi
+}
+if [ "$PARALLEL" = 1 ]; then
+  ( _P0=$PASS; _F0=$FAIL; section_begin "$SECTION_NAME"; if [ "$SECTION_ACTIVE" = 1 ]; then sec_47_review_thread_resolution_list_resolve; fi
   echo "$((PASS - _P0)) $((FAIL - _F0))" > "$WORK/.pl-$SECTIONS_N.cnt"
   ) >> "$WORK/.pl-$SECTIONS_N.log" 2>&1 &
   SECTIONS_N=$((SECTIONS_N + 1))
 else
 section_begin "$SECTION_NAME"
-if [ "$SECTION_ACTIVE" = 1 ]; then
-review_resolve_section
-fi
+if [ "$SECTION_ACTIVE" = 1 ]; then sec_47_review_thread_resolution_list_resolve; fi
 section_end
 fi
 
