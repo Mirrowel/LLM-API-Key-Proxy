@@ -44,6 +44,15 @@
 #                           trust gate — not merely the PR author.
 #   8. dispatch           — bot-reply guest mode (capped per run).
 #
+# INLINE REVIEW COMMENTS (a /pulls/comments/N subject) reach this pipeline as
+# ordinary mention notifications abroad (probe-verified 2026-11-29: GitHub
+# does deliver them, reason `mention`). They are fetched by id from
+# /pulls/comments/{id} and pass the same bot-loop, roster and
+# genuine-mention gates; the guest lane replies in the thread. The platform
+# repo stays denied here: home inline mentions are routed by the
+# pull_request_review_comment stub on the default branch, never by this
+# poller.
+#
 # Contract:
 #   env: GH_TOKEN (account PAT with `notifications` scope for poll mode;
 #        any token able to read the subject APIs for relay mode),
@@ -71,6 +80,7 @@ MAX_DISPATCH="${MAX_DISPATCH:-3}"
 dispatched=0
 declined=0
 acked=0
+failures=0
 
 log() { echo "mentions: $*"; }
 
@@ -202,7 +212,13 @@ while read -r n; do
     *) mark_read "$id"; declined=$((declined + 1)); continue ;;
   esac
 
-  # 2. guest repo rules — denied repos are locally handled (or unwanted)
+  # 2. guest repo rules — denied repos are locally handled (or unwanted).
+  # A /pulls/comments/N subject is an inline review comment abroad; the
+  # platform repo stays denied here (home has its own event stub).
+  review_comment_id=""
+  if [ "$reason" != "review_requested" ]; then
+    review_comment_id=$(printf '%s' "${latest_url:-}" | sed -n 's:.*/pulls/comments/\([0-9][0-9]*\)$:\1:p')
+  fi
   if ! repo_allowed "$repo"; then
     log "skip $reason in $repo (GUEST_REPO_RULES deny - local instance owns it)"
     mark_read "$id"; declined=$((declined + 1)); continue
@@ -296,8 +312,40 @@ while read -r n; do
     declined=$((declined + 1)); continue
   fi
   rel_comment_id=$(printf '%s' "${latest_url:-}" | sed -n 's:.*/issues/comments/\([0-9][0-9]*\)$:\1:p')
+  thread_type=""
 
-  if [ "$reason" = "review_requested" ]; then
+  if [ -n "$review_comment_id" ]; then
+    # Inline review comment: the comment itself is the trigger content, read
+    # from /pulls/comments/{id} (an issue-comment fetch would 404, and the
+    # old fallback to the PR body failed the mention gate every time). It
+    # must belong to the subject PR; the same bot/roster/token gates apply.
+    rc_json=$(gh api "/repos/$repo/pulls/comments/$review_comment_id" 2>/dev/null) || rc_json=""
+    trigger_author=$(printf '%s' "$rc_json" | jq -r '.user.login // empty')
+    body=$(printf '%s' "$rc_json" | jq -r '.body // empty')
+    rc_thread=$(printf '%s' "$rc_json" | jq -r '.pull_request_url // empty' | sed -n 's:.*/pulls/\([0-9][0-9]*\)$:\1:p')
+    if [ -z "$trigger_author" ] || [ -z "$body" ]; then
+      log "decline: could not fetch review comment $review_comment_id in $repo#$number"
+      declined=$((declined + 1)); continue
+    fi
+    if [ "$rc_thread" != "$number" ]; then
+      log "decline: review comment $review_comment_id belongs to PR #$rc_thread, not #$number"
+      declined=$((declined + 1)); continue
+    fi
+    if [ "$(is_bot "$trigger_author")" = true ]; then
+      declined=$((declined + 1)); continue
+    fi
+    if ! in_roster "$trigger_author"; then
+      log "decline: summoner @$trigger_author not on the cross-repo allowlist (review comment in $repo#$number)"
+      declined=$((declined + 1)); continue
+    fi
+    if ! has_mention_token "$body"; then
+      log "decline: no genuine @mention token in review comment $review_comment_id ($repo#$number)"
+      declined=$((declined + 1)); continue
+    fi
+    comment_id="$review_comment_id"
+    kind=mention
+    thread_type=review-comment
+  elif [ "$reason" = "review_requested" ]; then
     # Trust the ACTOR of the review_requested timeline event (who clicked
     # the button), not the PR author.
     actor=$(gh api "/repos/$repo/issues/$number/timeline?per_page=100" 2>/dev/null \
@@ -361,7 +409,7 @@ while read -r n; do
   fi
   if GH_TOKEN="${DISPATCH_GH_TOKEN:-$GH_TOKEN}" gh workflow run bot-reply-guest.yml --repo "$GITHUB_REPOSITORY" --ref "$DEFAULT_BRANCH" \
        -f "targetRepo=$repo" -f "threadNumber=$number" \
-       -f "commentId=${comment_id:-}" -f "triggerKind=$kind"; then
+       -f "commentId=${comment_id:-}" -f "triggerKind=$kind" -f "threadType=${thread_type:-}"; then
     dispatched=$((dispatched + 1))
     log "DISPATCHED guest bot-reply: @$trigger_author $kind in $repo#$number"
   else

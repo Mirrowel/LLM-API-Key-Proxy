@@ -78,7 +78,7 @@ find_diff() { # $1 explicit diff path (may be empty) -> prints a path, or nothin
     printf '%s' "$DIFF_FILE_PATH"
     return 0
   fi
-  pr=$(pr_default)
+  pr="${PR:-$(pr_default)}"
   if [ -n "$pr" ]; then
     for cand in "/tmp/kit/$pr/full_diff.patch" "/tmp/kit/$pr/incremental_diff.patch"; do
       if [ -f "$cand" ]; then printf '%s' "$cand"; return 0; fi

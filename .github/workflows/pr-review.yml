@@ -405,10 +405,10 @@ jobs:
       - name: React to trigger (lifecycle start)
         # "The bot listened" signal via the shared lifecycle script: eyes on
         # the triggering COMMENT when routed from one; eyes on the PR itself
-        # for auto-triggered and manual runs. Comments later transition to
-        # rocket (success) / confused (failure); PR/issue targets keep eyes
-        # by design. Cosmetic: never aborts the run. Skipped when fast-eyes
-        # (account mode) already posted - same login, same lifecycle.
+        # for auto-triggered and manual runs. Both targets transition to
+        # rocket (success) / confused (failure) at session end. Cosmetic:
+        # never aborts the run. Skipped when fast-eyes (account mode)
+        # already posted - same login, same lifecycle.
         continue-on-error: true
         if: (github.event_name == 'workflow_dispatch') && steps.fast_eyes.outputs.posted != 'true'
         env:
@@ -463,7 +463,7 @@ jobs:
           # from the configured identities (BOT_NAMES_JSON), never a baked
           # name.
           self_suffix=""
-          if printf '%s' "${BOT_NAMES_JSON:-[]}" | jq -e --arg a "$(printf '%s' "$author" | tr '[:upper:]' '[:lower:]')" 'index($a)' >/dev/null 2>&1; then
+          if printf '%s' "${BOT_NAMES_JSON:-[]}" | jq -e --arg a "$(printf '%s' "$author" | tr '[:upper:]' '[:lower:]')" 'map(ascii_downcase) | index($a) != null' >/dev/null 2>&1; then
             self_suffix=" (self-review: the author is you)"
           fi
           identity_title=$(printf '%s' "$title" | tr -d '\r\n')
@@ -712,6 +712,7 @@ jobs:
           cp -r .github/prompts/parts /tmp/parts
           cp -r .github/prompts/manifests /tmp/manifests
           cp -r .github/prompts/skills /tmp/skills
+          cp -r .github/prompts/appends /tmp/appends
           cp .github/scripts/assemble-prompt.sh /tmp/assemble-prompt.sh
           cp .github/scripts/scrub-workspace.sh /tmp/scrub-workspace.sh
           cp .github/scripts/fetch-roster.sh /tmp/fetch-roster.sh
@@ -968,9 +969,27 @@ jobs:
           fi
           # Substitute variables, embedding PR context and diff file path; DIFF_FILE_PATH kept local to this process
           TMP_DIR="${RUNNER_TEMP:-/tmp}"
+          # The metadata step runs before bot-config.sh merges the live account
+          # login, so recompute against the authoritative identity array here
+          # (and add the identity suffix if the early pass missed it).
+          author_lc=$(printf '%s' "${PR_AUTHOR:-}" | tr '[:upper:]' '[:lower:]')
+          review_is_self=false
+          if [ -n "$author_lc" ] && printf '%s' "${BOT_NAMES_JSON:-[]}" | jq -e --arg a "$author_lc" 'map(ascii_downcase) | index($a) != null' >/dev/null 2>&1; then
+            review_is_self=true
+            case "${THREAD_IDENTITY:-}" in
+              *"(self-review: the author is you)"*) ;;
+              *) THREAD_IDENTITY="${THREAD_IDENTITY:-} (self-review: the author is you)"; export THREAD_IDENTITY ;;
+            esac
+          fi
           VARS='${REVIEW_TYPE} ${PR_AUTHOR} ${PR_NUMBER} ${GITHUB_REPOSITORY} ${PR_HEAD_SHA} ${PULL_REQUEST_CONTEXT} ${DIFF_FILE_PATH} ${TRIGGER_MESSAGE} ${PREVIOUS_BOT_REVIEWS} ${AGENT_REVIEW_HISTORY} ${THREAD_CONTEXT} ${BOT_IDENTITY_LIST} ${BOT_IDENTITY_PRIMARY} ${REBASE_CONTEXT} ${LABEL_PALETTE} ${THREAD_IDENTITY}'
           # Prepend the security brief (with the verified requester + trust context lines)
           { envsubst '$REQUESTER_CONTEXT $TRUST_CONTEXT $TRUST_CONTEXT_WARNING $TRUST_CONTEXT_ERA $TRUSTED_PEOPLE' < /tmp/security-brief.md; SKILLS_ENVSUBST="$VARS" bash /tmp/assemble-prompt.sh "$MANIFEST" | DIFF_FILE_PATH="$DIFF_FILE_PATH" envsubst "$VARS"; } > "$TMP_DIR/assembled_prompt.txt"
+          # Self-review tone exists only when the PR author is one of this
+          # agent's identities; it is appended, never part of the manifest.
+          if [ "$review_is_self" = "true" ]; then
+            printf '\n' >> "$TMP_DIR/assembled_prompt.txt"
+            cat /tmp/appends/self-review-tone.md >> "$TMP_DIR/assembled_prompt.txt"
+          fi
           # Immediately clear large env after use
           echo "PULL_REQUEST_CONTEXT=" >> "$GITHUB_ENV"
 
@@ -1018,7 +1037,13 @@ jobs:
         # default (the --models flag would expose model names).
         if: always()
         run: |
-          bash /tmp/opencode-cleanup.sh now
+          if [ -f /tmp/opencode-cleanup.sh ]; then
+            bash /tmp/opencode-cleanup.sh now || true
+          else
+            echo "cleanup script unavailable (an earlier step failed); removing the config directly"
+            rm -f /tmp/.oc-booted "$HOME/.config/opencode/opencode.json" 2>/dev/null || true
+            rm -rf "$HOME/.mirrobot-plugins" 2>/dev/null || true
+          fi
           OC="$(command -v opencode || true)"
           if [ -z "$OC" ] && [ -x "$HOME/.local/bin/opencode" ]; then OC="$HOME/.local/bin/opencode"; fi
           if [ -n "$OC" ]; then
@@ -1068,28 +1093,54 @@ jobs:
               echo "Decrypt locally: \`python decrypt_share_link.py\` and paste the block above."
             } >> "$GITHUB_STEP_SUMMARY"
             if [ -s "$TMP_DIR/session-meta.txt" ]; then
-              cat "$TMP_DIR/session-meta.txt"
+              cat "$TMP_DIR/session-meta.txt" >> "$GITHUB_STEP_SUMMARY"
             fi
+          fi
+          if [ ! -s "$TMP_DIR/session-meta.txt" ]; then
+            {
+              echo "### Session export failed"
+              echo
+              echo "No encrypted session artifact was produced this run. The passive export step did not finish; its log carries the error."
+              if [ -s "$TMP_DIR/session-export-error.txt" ]; then
+                echo
+                echo '```'
+                head -c 2000 "$TMP_DIR/session-export-error.txt"
+                echo '```'
+              fi
+            } >> "$GITHUB_STEP_SUMMARY"
           fi
 
       - name: Lifecycle reaction (session success)
-        # Comment targets: eyes -> rocket. PR/issue targets keep eyes by
-        # design (a rocket on the PR itself could read as endorsing it).
+        # The post that triggered the run gets the result emote: eyes ->
+        # rocket on a routed comment, the same transition on the PR itself
+        # for auto-triggered and review-request runs.
         continue-on-error: true
-        if: success() && (github.event_name == 'workflow_dispatch') && inputs.commentId != ''
+        if: success() && (github.event_name == 'workflow_dispatch')
         env:
           GH_TOKEN: ${{ steps.setup.outputs.token }}
           ROUTED_COMMENT_ID: ${{ inputs.commentId }}
-        run: bash /tmp/react.sh success comment "$ROUTED_COMMENT_ID"
+          PR_NUMBER: ${{ inputs.prNumber }}
+        run: |
+          if [ -n "$ROUTED_COMMENT_ID" ]; then
+            bash /tmp/react.sh success comment "$ROUTED_COMMENT_ID"
+          else
+            bash /tmp/react.sh success issue "$PR_NUMBER"
+          fi
 
       - name: Lifecycle reaction (session failure)
-        # Comment targets: eyes -> confused. PR/issue targets keep eyes.
+        # Eyes -> confused on the triggering post (comment, or the PR itself).
         continue-on-error: true
-        if: failure() && (github.event_name == 'workflow_dispatch') && inputs.commentId != ''
+        if: failure() && (github.event_name == 'workflow_dispatch')
         env:
           GH_TOKEN: ${{ steps.setup.outputs.token }}
           ROUTED_COMMENT_ID: ${{ inputs.commentId }}
-        run: bash /tmp/react.sh failure comment "$ROUTED_COMMENT_ID"
+          PR_NUMBER: ${{ inputs.prNumber }}
+        run: |
+          if [ -n "$ROUTED_COMMENT_ID" ]; then
+            bash /tmp/react.sh failure comment "$ROUTED_COMMENT_ID"
+          else
+            bash /tmp/react.sh failure issue "$PR_NUMBER"
+          fi
 
       - name: Verify AI Review Footers
         if: always() && (github.event_name == 'workflow_dispatch')

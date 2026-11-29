@@ -32,11 +32,11 @@ on:
         required: false
         type: string
       commentId:
-        description: 'Triggering comment id in the foreign repo (empty = body mention / guest relay)'
+        description: 'Triggering comment id in the foreign repo (empty = body mention / guest relay); with threadType=review-comment it is the inline review comment id'
         required: false
         type: string
       threadType:
-        description: 'issue (default) | discussion | discussion-new'
+        description: 'issue (default) | discussion | discussion-new | review-comment (an inline review-comment thread)'
         required: false
         default: ''
         type: string
@@ -158,12 +158,13 @@ jobs:
           if [ -n "${THREAD_TYPE:-}" ]; then
             case "$THREAD_TYPE" in
               discussion|discussion-new) ;;
+              review-comment) ;;   # handled with the issue/PR resolves below
               *) echo "::error::Unknown threadType '${THREAD_TYPE}'."; echo "should_proceed=false" >> "$GITHUB_OUTPUT"; exit 0 ;;
             esac
           fi
 
           # DISCUSSIONS: GraphQL only (REST endpoints do not exist).
-          if [ -n "${THREAD_TYPE:-}" ]; then
+          if [ "${THREAD_TYPE:-}" = "discussion" ] || [ "${THREAD_TYPE:-}" = "discussion-new" ]; then
             D_OWNER="${TARGET_REPO%%/*}"; D_NAME="${TARGET_REPO##*/}"
             # NOTE: never "${CONTEXT_LIMITS_JSON:-{}}" — the first } terminates
             # the expansion (live-caught: jq Unmatched '}').
@@ -264,16 +265,35 @@ jobs:
               echo "should_proceed=false" >> "$GITHUB_OUTPUT"; exit 0
             fi
 
+            # The thread the agent was called in goes FIRST and in full (its
+            # replies shown up to the fetch window, the summon marked); the
+            # remaining threads follow, with a one-line placeholder at its
+            # position, so the reply lands where it was asked and the
+            # history still reads whole.
+            trig_thread_rendered=""
+            if [ "$trig_is_comment" = "1" ]; then
+              trig_thread_rendered=$(printf '%s' "$disc_json" | jq -r --arg anchor "$trig_anchor" --arg node "$trig_node" --argjson bc "$LIM_BC" '
+                def clip($s): if ($s | length) > $bc then ($s[0:$bc] + "\n[truncated]") else $s end;
+                (.comments.nodes // []) | map(select(.id == $anchor)) | first
+                | if . == null then "" else
+                    "- [\(.id)] \(.author.login // "?") (\(.authorAssociation // "NONE")) at \(.createdAt):\n\(clip(.body // ""))"
+                    + (if ((.replies.nodes // []) | length) > 0 then "\n" + ([ (.replies.nodes // [])[] | "    ↳ [\(.id)] \(.author.login // "?"): \(clip(.body // ""))" + (if .id == $node then "  <- the comment you were called in" else "" end) ] | join("\n")) else "" end)
+                    + (if (.replies.totalCount // 0) > ((.replies.nodes // []) | length) then "\n    [\((.replies.totalCount // 0) - ((.replies.nodes // []) | length)) replies not shown here (older than the window)]" else "" end)
+                  end')
+            fi
             comments_rendered=$(printf '%s' "$disc_json" | jq -r \
                 --arg ig "${CONTEXT_IGNORE_AUTHORS:-}" \
                 --argjson pats "${CONTEXT_FILTER_PATTERNS_JSON:-[]}" \
                 --argjson bc "$LIM_BC" \
                 --argjson dt "$LIM_DT" \
-                --argjson dr "$LIM_DR" '
+                --argjson dr "$LIM_DR" \
+                --arg anchor "${trig_anchor:-}" '
+                . as $root |
                 def noise($b): ($b | ascii_downcase) as $lb | [($pats[] | ascii_downcase) as $p | select($lb | test("(?i)" + $p))] | length > 0;
                 def clip($s): if ($s | length) > $bc then ($s[0:$bc] + "\n[truncated]") else $s end;
                 def kept($u): ($u | ascii_downcase) as $l | ($ig | ascii_downcase | split(",") | map(select(length > 0))) | index($l) | not;
-                [ (.comments.nodes // [])[]
+                [ ($root.comments.nodes // [])[]
+                  | select($anchor == "" or .id != $anchor)
                   | select(.isMinimized != true)
                   | select(kept(.author.login // ""))
                   | select((.body // "") | noise(.) | not)
@@ -289,13 +309,26 @@ jobs:
                         + (if ($show | length) > 0 then "\n" + ([$show[] | "    ↳ [\(.id)] \(.author.login // "?"): \(clip(.body // ""))"] | join("\n")) else "" end)
                         + (if $rdrop > 0 then "\n    [\($rdrop) replies not shown here (older than the window or filtered) - retrieve via GraphQL replies() if they matter]" else "" end)) } ]
                 | sort_by(.at) | reverse | .[0:$dt] | sort_by(.at)
+                | (if $anchor == "" then . else
+                     . as $shown
+                     | ($root.comments.nodes // [] | map(select(.id == $anchor)) | first) as $t
+                     | if $t == null then $shown else
+                         ($t.createdAt // "0") as $tat
+                         | if ($shown | length) == 0 or $tat >= $shown[0].at then
+                             ([$shown[] | select(.at <= $tat)] + [{at: $tat, txt: "[here: the comment thread you were called in (by \($t.author.login // "?") at \($t.createdAt)) - shown in full above]"}] + [$shown[] | select(.at > $tat)])
+                           else $shown end
+                       end
+                   end)
                 | map(.txt) | join("\n\n")')
             total_threads=$(printf '%s' "$disc_json" | jq -r '.comments.totalCount // (.comments.nodes | length)')
             shown_threads=$(printf '%s\n' "$comments_rendered" | grep -cE '^- .+ \((OWNER|MEMBER|COLLABORATOR|CONTRIBUTOR|FIRST_TIME_CONTRIBUTOR|NONE)\) at [0-9]{4}-' || true)
+            if printf '%s\n' "$comments_rendered" | grep -q '^\[here: the comment thread you were called in'; then shown_threads=$((shown_threads + 1)); fi
             threads_note=""
             if [ "$total_threads" -gt "$shown_threads" ]; then
               threads_note="$(printf '\n[%s threads not shown here (older than the window or filtered) - retrieve via GraphQL if they matter]' "$((total_threads - shown_threads))")"
             fi
+            trig_section=""
+            [ -n "$trig_thread_rendered" ] && trig_section="$(printf 'THE THREAD YOU WERE CALLED IN (shown first, in full):\n%s\n\n' "$trig_thread_rendered")"
 
             cat_hdr=$(printf '%s\n' "$disc_json" | jq -r '"Discussion #\(.number): \(.title)\nCategory: \(.category.name)\(if .category.isAnswerable then " (answerable)" else "" end)\(if .isAnswered == true then " | ANSWERED" elif .isAnswered == false then "" else "" end)\nOpened by \(.author.login // "?") at \(.createdAt)"')
 
@@ -308,7 +341,7 @@ jobs:
             echo "REACTION_SUBJECT_NODE=${trig_node}" >> "$GITHUB_ENV"
             echo "DISCUSSION_NODE_ID=$(printf '%s' "$disc_json" | jq -r '.id')" >> "$GITHUB_ENV"
             echo "DISCUSSION_TITLE=$(printf '%s' "$disc_json" | jq -r '.title')" >> "$GITHUB_ENV"
-            echo "THREAD_IDENTITY=Discussion #$(printf '%s' "$disc_json" | jq -r '.number') \"$(printf '%s' "$disc_json" | jq -r '.title' | tr -d '\r\n')\" by @$(printf '%s' "$disc_json" | jq -r '.author.login // "?"') in ${TARGET_REPO}." >> "$GITHUB_ENV"
+            echo "THREAD_IDENTITY=Discussion #$(printf '%s' "$disc_json" | jq -r '.number') \"$(printf '%s' "$disc_json" | jq -r '.title' | tr -d '\r\n')\" by @$(printf '%s' "$disc_json" | jq -r '.author.login // "?"') in ${TARGET_REPO}.$( [ "$trig_is_comment" = 1 ] && printf ' You were called from one of its comment threads.' )" >> "$GITHUB_ENV"
             RCB_DELIM="RESOLVED_BODY_EOF_$(openssl rand -hex 8)"
             { printf 'RESOLVED_COMMENT_BODY<<%s\n' "$RCB_DELIM"; printf '%s\n' "$trig_body"; printf '%s\n' "$RCB_DELIM"; } >> "$GITHUB_ENV"
             TM_DELIM="GH_TRIGGER_MSG_$(openssl rand -hex 8)"
@@ -316,7 +349,7 @@ jobs:
             TC_DELIM="DISC_CTX_EOF_$(openssl rand -hex 8)"
             DISC_BODY=$(printf '%s' "$disc_json" | jq -r '(.body // "") | if length > 8000 then .[0:8000] + "\n[discussion body truncated]" else . end')
             { printf 'THREAD_CONTEXT<<%s\n' "$TC_DELIM"
-              printf '%s\n\nDiscussion body:\n%s\n\nComment threads (the %s most recent top-level, up to %s replies each, oldest-first below, filtered):\n%s%s\n' "$cat_hdr" "$DISC_BODY" "$LIM_DT" "$LIM_DR" "$comments_rendered" "$threads_note"
+              printf '%s\n\nDiscussion body:\n%s\n\n%sComment threads (the %s most recent top-level, up to %s replies each, oldest-first below, filtered):\n%s%s\n' "$cat_hdr" "$DISC_BODY" "$trig_section" "$LIM_DT" "$LIM_DR" "$comments_rendered" "$threads_note"
               printf '%s\n' "$TC_DELIM"; } >> "$GITHUB_ENV"
             if [ "$trig_is_comment" = "1" ]; then
               echo "DISCUSSION_REPLY_TO_NODE=${trig_anchor}" >> "$GITHUB_ENV"
@@ -349,6 +382,27 @@ jobs:
               | jq -r '[.[] | select(.event == "review_requested") | .actor.login] | last // ""')
             trigger_author="${actor:-$author}"
             trigger_message="${actor:-someone} requested your review on ${TARGET_REPO}#${THREAD_NUM_INPUT}. Review it as asked (guest rules apply)."
+          elif [ "${THREAD_TYPE:-}" = "review-comment" ]; then
+            # Inline review-comment summon (an inline thread on a PR diff).
+            # The comment is read from /pulls/comments/{id}; its review and
+            # thread are rendered at the head of the thread context below.
+            rc_json=$(gh api "/repos/${TARGET_REPO}/pulls/comments/${COMMENT_ID_INPUT}" 2>/dev/null) || {
+              echo "::notice::Inline review comment ${COMMENT_ID_INPUT} not readable in ${TARGET_REPO}."; echo "should_proceed=false" >> "$GITHUB_OUTPUT"; exit 0; }
+            author=$(printf '%s' "$rc_json" | jq -r '.user.login // empty')
+            body=$(printf '%s' "$rc_json" | jq -r '.body // empty')
+            if [ -z "$author" ] || [ -z "$body" ]; then
+              echo "::notice::Inline review comment ${COMMENT_ID_INPUT} carries no readable author or body; declining."; echo "should_proceed=false" >> "$GITHUB_OUTPUT"; exit 0
+            fi
+            rc_thread=$(printf '%s' "$rc_json" | jq -r '.pull_request_url // empty' | sed -n 's:.*/pulls/\([0-9][0-9]*\)$:\1:p')
+            [ "$rc_thread" = "$THREAD_NUM_INPUT" ] || {
+              echo "::notice::Inline review comment ${COMMENT_ID_INPUT} belongs to PR #${rc_thread}, not #${THREAD_NUM_INPUT}; declining."; echo "should_proceed=false" >> "$GITHUB_OUTPUT"; exit 0; }
+            trigger_assoc=$(printf '%s' "$rc_json" | jq -r '.author_association // "GUEST_SUMMONER"')
+            comment_id="$COMMENT_ID_INPUT"
+            is_pr=true
+            trigger_author="$author"
+            trigger_message="$body"
+            echo "REVIEW_COMMENT_ID=${COMMENT_ID_INPUT}" >> "$GITHUB_ENV"
+            echo "REVIEW_COMMENT_WHERE=$(printf '%s' "$rc_json" | jq -r '"\(.path // "?"):\(.line // .original_line // "?")"')" >> "$GITHUB_ENV"
           elif [ -n "${COMMENT_ID_INPUT:-}" ]; then
             comment_json=$(gh api "/repos/${TARGET_REPO}/issues/comments/${COMMENT_ID_INPUT}" 2>/dev/null) || {
               echo "::notice::Foreign comment ${COMMENT_ID_INPUT} not readable."; echo "should_proceed=false" >> "$GITHUB_OUTPUT"; exit 0; }
@@ -472,7 +526,7 @@ jobs:
           fi
           echo "RESOLVED_IS_PR=${is_pr}" >> "$GITHUB_ENV"
           kind_label="Issue"; [ "$is_pr" = "true" ] && kind_label="PR"
-          echo "THREAD_IDENTITY=${kind_label} #${THREAD_NUM_INPUT} \"$(printf '%s' "${i_title:-untitled}" | tr -d '\r\n')\" by @${i_author:-$author} in ${TARGET_REPO}." >> "$GITHUB_ENV"
+          echo "THREAD_IDENTITY=${kind_label} #${THREAD_NUM_INPUT} \"$(printf '%s' "${i_title:-untitled}" | tr -d '\r\n')\" by @${i_author:-$author} in ${TARGET_REPO}.$( [ -n "${REVIEW_COMMENT_ID:-}" ] && printf ' You were summoned from an inline review comment by @%s on %s (its review and thread lead the thread context).' "$trigger_author" "${REVIEW_COMMENT_WHERE:-?}" )" >> "$GITHUB_ENV"
           echo "THREAD_AUTHOR=${i_author:-$author}" >> "$GITHUB_ENV"
           echo "RESOLVED_COMMENT_ID=${comment_id}" >> "$GITHUB_ENV"
           echo "RESOLVED_COMMENT_AUTHOR=${trigger_author}" >> "$GITHUB_ENV"
@@ -495,7 +549,13 @@ jobs:
           COMMENT_ID: ${{ env.RESOLVED_COMMENT_ID }}
         run: |
           posted=false
-          if [ -n "${THREAD_TYPE:-}" ]; then
+          if [ "${THREAD_TYPE:-}" = "review-comment" ]; then
+            # Inline review comment: its own reactions endpoint.
+            if gh api --method POST -H "Accept: application/vnd.github+json" \
+              "/repos/${TARGET_REPO}/pulls/comments/${COMMENT_ID}/reactions" -f content=eyes >/dev/null 2>&1; then
+              posted=true
+            fi
+          elif [ -n "${THREAD_TYPE:-}" ]; then
             # Discussions (incl. new-discussion bodies): GraphQL on the
             # subject node.
             if gh api graphql -f query="mutation { addReaction(input: {subjectId: \"${REACTION_SUBJECT_NODE}\", content: EYES}) { reaction { content } } }" >/dev/null 2>&1; then
@@ -561,7 +621,9 @@ jobs:
           TARGET_REPO: ${{ env.TARGET_REPO }}
         # Workspace copy is SAFE here: still the platform checkout.
         run: |
-          if [ -n "${THREAD_TYPE:-}" ]; then
+          if [ "${THREAD_TYPE:-}" = "review-comment" ]; then
+            bash .github/scripts/react.sh start review-comment "$COMMENT_ID"
+          elif [ -n "${THREAD_TYPE:-}" ]; then
             bash .github/scripts/react.sh start discussion "${REACTION_SUBJECT_NODE}"
           elif [ -n "$COMMENT_ID" ]; then
             bash .github/scripts/react.sh start comment "$COMMENT_ID"
@@ -598,6 +660,7 @@ jobs:
           cp -r .github/prompts/parts /tmp/parts
           cp -r .github/prompts/manifests /tmp/manifests
           cp -r .github/prompts/skills /tmp/skills
+          cp -r .github/prompts/appends /tmp/appends
           cp .github/prompts/security-brief-guest.md /tmp/security-brief-guest.md
           chmod +x /tmp/*.sh
           chmod +x /tmp/post/*.sh
@@ -741,7 +804,7 @@ jobs:
           # with home PR mode: reviews, threads, own-review elevation).
           PREFIX_TEXT=$(printf 'Type: Pull Request (GUEST repository)\nRepository: %s\nPR Number: #%s\nTitle: %s\nAuthor: %s\nCreated At: %s\nBase Branch (target): %s\nHead Branch (source): %s\nState: %s\nTotal Commits: %s\nAdditions: %s\nDeletions: %s\nChanged Files: %s %s - per-file compact list: /tmp/kit/%s/changed-files.txt\n<pull_request_body>\n%s\n</pull_request_body>\n<linked_issues>\n%s\n</linked_issues>\n<cross_references>\n%s\n</cross_references>' \
             "$TARGET_REPO" "$THREAD_NUMBER" "$title" "$author" "$created_at" "$base_branch" "$head_branch" "$state" "$total_commits" "$additions" "$deletions" "$changed_files_count" "$changed_files_summary" "$THREAD_NUMBER" "$pr_body_clipped" "$linked_issues" "$pr_xrefs")
-          if ! PREFIX_TEXT="$PREFIX_TEXT" QUERY_REPO="$TARGET_REPO" bash /tmp/fetch-pr-discussion.sh "$THREAD_NUMBER"; then
+          if ! PREFIX_TEXT="$PREFIX_TEXT" QUERY_REPO="$TARGET_REPO" TRIGGER_REVIEW_COMMENT_ID="${REVIEW_COMMENT_ID:-}" bash /tmp/fetch-pr-discussion.sh "$THREAD_NUMBER"; then
             echo "::warning::Discussion context unavailable - proceeding with metadata-only context."
             echo "PREVIOUS_BOT_REVIEWS=(No previous reviews by this agent yet.)" >> "$GITHUB_ENV"
             echo "AGENT_REVIEW_HISTORY=(No older reviews by this agent.)" >> "$GITHUB_ENV"
@@ -809,7 +872,7 @@ jobs:
           # every guest kit run failed querying the HOME repo).
           if [ "${RESOLVED_IS_PR:-false}" = "true" ]; then
             if KIT_OUT=$(KIT_REPO="$TARGET_REPO" bash /tmp/generate-review-kit.sh "$THREAD_NUMBER" 2>&1); then
-              KIT_SUMMARY=$(printf '%s' "$KIT_OUT" | grep -E '^  (Review type|Instructions|Incremental diff|Full diff|KIT)' | sed 's/^ *//' | paste -sd ' | ' - | cut -c1-500)
+              KIT_SUMMARY=$(printf '%s' "$KIT_OUT" | grep -E '^(KIT RESULT|  (Review type|Instructions|Incremental diff|Full diff|Head SHA file))' | sed 's/^ *//' | paste -sd ' | ' - | cut -c1-500)
               echo "KIT_OUT_START"; printf '%s\n' "$KIT_OUT"; echo "KIT_OUT_END"
             else
               # Failure is LOUD: the reason rides the log AND the summary
@@ -887,7 +950,13 @@ jobs:
       - name: Post-run cleanup and usage stats
         if: always()
         run: |
-          bash /tmp/opencode-cleanup.sh now || true
+          if [ -f /tmp/opencode-cleanup.sh ]; then
+            bash /tmp/opencode-cleanup.sh now || true
+          else
+            echo "cleanup script unavailable (an earlier step failed); removing the config directly"
+            rm -f /tmp/.oc-booted "$HOME/.config/opencode/opencode.json" 2>/dev/null || true
+            rm -rf "$HOME/.mirrobot-plugins" 2>/dev/null || true
+          fi
           {
             echo "### Agent usage (this run)"
             echo '```'
@@ -938,9 +1007,22 @@ jobs:
                 echo "Context: $(cat "$RUNNER_TEMP/share-link.ctx")"
               fi
             } >> "$GITHUB_STEP_SUMMARY"
-            if [ -s "$TMP_DIR/session-meta.txt" ]; then
-              cat "$TMP_DIR/session-meta.txt"
+            if [ -s "$RUNNER_TEMP/session-meta.txt" ]; then
+              cat "$RUNNER_TEMP/session-meta.txt" >> "$GITHUB_STEP_SUMMARY"
             fi
+          fi
+          if [ ! -s "$RUNNER_TEMP/session-meta.txt" ]; then
+            {
+              echo "### Session export failed"
+              echo
+              echo "No encrypted session artifact was produced this run. The passive export step did not finish; its log carries the error."
+              if [ -s "$RUNNER_TEMP/session-export-error.txt" ]; then
+                echo
+                echo '```'
+                head -c 2000 "$RUNNER_TEMP/session-export-error.txt"
+                echo '```'
+              fi
+            } >> "$GITHUB_STEP_SUMMARY"
           fi
 
       - name: Lifecycle reaction (session success)
@@ -951,7 +1033,9 @@ jobs:
           TARGET_REPO: ${{ env.TARGET_REPO }}
           COMMENT_ID: ${{ env.RESOLVED_COMMENT_ID }}
         run: |
-          if [ -n "${THREAD_TYPE:-}" ]; then
+          if [ "${THREAD_TYPE:-}" = "review-comment" ]; then
+            bash /tmp/react.sh success review-comment "$COMMENT_ID"
+          elif [ -n "${THREAD_TYPE:-}" ]; then
             bash /tmp/react.sh success discussion "${REACTION_SUBJECT_NODE}"
           elif [ -n "${COMMENT_ID}" ]; then
             bash /tmp/react.sh success comment "$COMMENT_ID"
@@ -967,7 +1051,9 @@ jobs:
           TARGET_REPO: ${{ env.TARGET_REPO }}
           COMMENT_ID: ${{ env.RESOLVED_COMMENT_ID }}
         run: |
-          if [ -n "${THREAD_TYPE:-}" ]; then
+          if [ "${THREAD_TYPE:-}" = "review-comment" ]; then
+            bash /tmp/react.sh failure review-comment "$COMMENT_ID"
+          elif [ -n "${THREAD_TYPE:-}" ]; then
             bash /tmp/react.sh failure discussion "${REACTION_SUBJECT_NODE}"
           elif [ -n "${COMMENT_ID}" ]; then
             bash /tmp/react.sh failure comment "$COMMENT_ID"

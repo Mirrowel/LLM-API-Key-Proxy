@@ -1,0 +1,153 @@
+# ============================================================================
+# INLINE REVIEW COMMENT ROUTER (signal + fast path)
+# ============================================================================
+# Purpose: answer @mentions inside inline review comments on PRs in THIS
+#          repository. issue_comment does not fire for review comments, and
+#          pull_request_review_comment runs the workflow file from the PR's
+#          MERGE COMMIT (platform rule), so this file is that event's entry.
+#          It behaves like the PR Review Trigger stub (zero secrets, no
+#          checkout, dispatch on the default branch) with one addition: on
+#          FORK PRs GitHub gives that run a read-only token, so the direct
+#          dispatch is impossible there. In that case the run publishes a
+#          one-value fallback artifact and the sibling bridge workflow
+#          (review-comment-bridge.yml), which runs on the default branch
+#          with write permissions, finishes the routing.
+#
+# EXECUTES FROM: THE PR's MERGE COMMIT. The HONEST copy's ceiling is a
+#   dispatch plus a comment id in an artifact: ZERO secrets referenced, no
+#   checkout, no repository content read. A TAMPERED copy (same-repo
+#   branch or fork merge) is the accepted exposure the other stubs already
+#   document; every dispatch targets the default branch, and both the
+#   bridge and Bot Reply re-fetch and re-validate the comment from the API,
+#   so the artifact can only ever name a genuine review comment.
+#   UPDATE DOCTRINE: platform files (.github) are maintained main-first.
+#
+# Gates (cheap, non-authoritative; the bridge and Bot Reply re-validate):
+#   - bot authors never start a runner ([bot] suffix, platform convention);
+#   - our declared identities are skipped inside the step;
+#   - the body must carry a genuine @identity token (case-insensitive, bare
+#     app form accepted) or nothing is dispatched;
+#   - OPEN_TRIGGERING off limits summons to collaborators/trusted users.
+# ============================================================================
+
+name: Inline Review Comment Router
+
+on:
+  pull_request_review_comment:
+    types: [created]
+
+# The comment id rides the run name for log readability; the bridge reads it
+# from the fallback artifact, never from here (run names are PR-influenced).
+run-name: review-comment-${{ github.event.comment.id }}
+
+permissions:
+  contents: read
+  actions: write   # fast-path dispatch; silently downgraded to read on
+                   # fork PRs (platform rule) - that path uses the artifact
+
+jobs:
+  route:
+    if: |
+      vars.AGENT_PAUSED != 'true' &&
+      !fromJSON(vars.AGENT_PAUSED_PARTS_JSON || '{}')['bot-reply'] &&
+      !endsWith(github.event.comment.user.login, '[bot]') &&
+      contains(github.event.comment.body, '@')
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - name: Validate the mention and dispatch Bot Reply
+        id: signal
+        env:
+          GH_TOKEN: ${{ github.token }}
+          COMMENT_ID: ${{ github.event.comment.id }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          BASE_REPO: ${{ github.event.pull_request.base.repo.full_name }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          # Untrusted content travels via env only (never interpolated into
+          # run:); it feeds the cheap gate here and nothing else.
+          COMMENT_BODY: ${{ github.event.comment.body }}
+          COMMENT_AUTHOR: ${{ github.event.comment.user.login }}
+          AUTHOR_ASSOC: ${{ github.event.comment.author_association }}
+          BOT_IDENTITIES_INPUT: ${{ vars.BOT_IDENTITIES || '' }}
+          OPEN_TRIGGERING: ${{ vars.OPEN_TRIGGERING || 'true' }}
+          TRUSTED_USERS: ${{ vars.TRUSTED_AGENT_USERS || '' }}
+        run: |
+          set -uo pipefail
+
+          if [ "$BASE_REPO" != "$GITHUB_REPOSITORY" ]; then
+            echo "::notice::Review comment base is ${BASE_REPO}, not this repository; not routed."
+            exit 0
+          fi
+
+          author_lc=$(printf '%s' "$COMMENT_AUTHOR" | tr 'A-Z' 'a-z')
+          if printf '%s' "$author_lc" | grep -q '\[bot\]$'; then
+            echo "::notice::Review comment authored by a bot identity; not routed."
+            exit 0
+          fi
+
+          # Declared identities are never summoned (the [bot] suffix above is
+          # only the generic shape; the account identity has none).
+          ids="${BOT_IDENTITIES_INPUT:-mirrobot-agent, mirrobot-agent[bot]}"
+          if printf '%s' "$ids" | tr ',;' '\n\n' | tr 'A-Z' 'a-z' \
+             | sed 's/^[[:space:]]*//;s/[[:space:]]*$//' | awk 'NF' | grep -qxF "$author_lc"; then
+            echo "::notice::Review comment authored by our own identity; not routed."
+            exit 0
+          fi
+
+          # Genuine mention token (case-insensitive, fixed string, dual form).
+          body_lc=$(printf '%s' "$COMMENT_BODY" | tr 'A-Z' 'a-z')
+          hit=0
+          while read -r n; do
+            n=$(printf '%s' "$n" | tr 'A-Z' 'a-z' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')
+            [ -n "$n" ] || continue
+            for tok in "@$n" "@${n%\[bot\]}"; do
+              case "$body_lc" in *"$tok"*) hit=1; break 2 ;; esac
+            done
+          done <<< "$(printf '%s' "$ids" | tr ',;' '\n\n')"
+          if [ "$hit" = "0" ]; then
+            echo "::notice::No identity mention in review comment #${COMMENT_ID}; not routed."
+            exit 0
+          fi
+
+          # Open-triggering gate (mirrors the router): when off, only
+          # collaborators/trusted users may summon.
+          if [ "${OPEN_TRIGGERING}" != "true" ]; then
+            authorized=no
+            case "${AUTHOR_ASSOC}" in
+              OWNER|MEMBER|COLLABORATOR) authorized=yes ;;
+            esac
+            if [ "$authorized" = "no" ] && [ -n "${TRUSTED_USERS}" ]; then
+              if printf '%s' "$TRUSTED_USERS" | tr ',;' '\n\n' | tr 'A-Z' 'a-z' \
+                 | sed 's/^[[:space:]]*//;s/[[:space:]]*$//' | awk 'NF' | grep -qxF "$author_lc"; then
+                authorized=yes
+              fi
+            fi
+            if [ "$authorized" = "no" ]; then
+              echo "::notice::OPEN_TRIGGERING is off and @${COMMENT_AUTHOR} (${AUTHOR_ASSOC}) is not a collaborator or trusted user; not routed."
+              exit 0
+            fi
+          fi
+
+          # FAST PATH: dispatch directly when this run holds a write token
+          # (every same-repo PR). Fork PRs get a read-only token, the call
+          # fails, and the fallback below hands the id to the bridge.
+          if gh workflow run bot-reply.yml --repo "$GITHUB_REPOSITORY" --ref "$DEFAULT_BRANCH" \
+               -f commentId="$COMMENT_ID" -f threadNumber="$PR_NUMBER" -f threadType=review-comment; then
+            echo "::notice::Dispatched Bot Reply for review comment #${COMMENT_ID} on PR #${PR_NUMBER}."
+            echo "fallback=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo "::warning::Direct dispatch unavailable (read-only token, likely a fork PR); handing the comment id to the bridge."
+          printf '%s' "$COMMENT_ID" > "$GITHUB_WORKSPACE/review-comment-id.txt"
+          echo "fallback=true" >> "$GITHUB_OUTPUT"
+
+      - name: Publish the fallback signal
+        # Only reached when the direct dispatch failed (fork PRs). One value,
+        # never trusted: the bridge re-fetches the comment from the API.
+        if: steps.signal.outputs.fallback == 'true'
+        uses: actions/upload-artifact@v7
+        with:
+          name: review-comment-signal
+          path: review-comment-id.txt
+          retention-days: 1
+          if-no-files-found: error

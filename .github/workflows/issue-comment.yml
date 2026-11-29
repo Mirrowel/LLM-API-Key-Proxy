@@ -315,8 +315,8 @@ jobs:
           echo "THREAD_IDENTITY=Issue #$ISSUE_NUMBER \"$(printf '%s' "$title" | tr -d '\r\n')\" by @$author in $GITHUB_REPOSITORY." >> "$GITHUB_ENV"
 
       - name: React (lifecycle start)
-        # Eyes on the ISSUE itself - issue targets keep eyes by design
-        # (no terminal reaction; see react.sh).
+        # Eyes on the ISSUE that triggered the analysis; the terminal steps
+        # at the end of the job swap them for rocket/confused.
         continue-on-error: true
         env:
           GH_TOKEN: ${{ steps.setup.outputs.token }}
@@ -366,8 +366,14 @@ jobs:
         # expose model names).
         if: always()
         run: |
-            bash /tmp/opencode-cleanup.sh now
-              OC="$(command -v opencode || true)"
+            if [ -f /tmp/opencode-cleanup.sh ]; then
+              bash /tmp/opencode-cleanup.sh now || true
+            else
+              echo "cleanup script unavailable (an earlier step failed); removing the config directly"
+              rm -f /tmp/.oc-booted "$HOME/.config/opencode/opencode.json" 2>/dev/null || true
+              rm -rf "$HOME/.mirrobot-plugins" 2>/dev/null || true
+            fi
+            OC="$(command -v opencode || true)"
             if [ -z "$OC" ] && [ -x "$HOME/.local/bin/opencode" ]; then OC="$HOME/.local/bin/opencode"; fi
             if [ -n "$OC" ]; then
               { echo "### Agent usage (this run)"; echo '```'; "$OC" stats 2>/dev/null || true; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
@@ -416,6 +422,35 @@ jobs:
               echo "Decrypt locally: \`python decrypt_share_link.py\` and paste the block above."
             } >> "$GITHUB_STEP_SUMMARY"
             if [ -s "$TMP_DIR/session-meta.txt" ]; then
-              cat "$TMP_DIR/session-meta.txt"
+              cat "$TMP_DIR/session-meta.txt" >> "$GITHUB_STEP_SUMMARY"
             fi
           fi
+          if [ ! -s "$TMP_DIR/session-meta.txt" ]; then
+            {
+              echo "### Session export failed"
+              echo
+              echo "No encrypted session artifact was produced this run. The passive export step did not finish; its log carries the error."
+              if [ -s "$TMP_DIR/session-export-error.txt" ]; then
+                echo
+                echo '```'
+                head -c 2000 "$TMP_DIR/session-export-error.txt"
+                echo '```'
+              fi
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Lifecycle reaction (session success)
+        # Eyes -> rocket on the issue that triggered the analysis.
+        continue-on-error: true
+        if: success()
+        env:
+          GH_TOKEN: ${{ steps.setup.outputs.token }}
+        run: bash /tmp/react.sh success issue "$ISSUE_NUMBER"
+
+      - name: Lifecycle reaction (session failure)
+        # Eyes -> confused on the issue that triggered the analysis.
+        continue-on-error: true
+        if: failure()
+        env:
+          GH_TOKEN: ${{ steps.setup.outputs.token }}
+        run: bash /tmp/react.sh failure issue "$ISSUE_NUMBER"

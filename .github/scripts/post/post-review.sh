@@ -12,7 +12,9 @@
 usage() {
   cat <<'EOF'
 usage: post-review.sh <body.md> <comments.json> --event COMMENT|APPROVE|REQUEST_CHANGES [options]
-  --sha SHA              reviewed commit (default /tmp/head_sha.txt, else git HEAD)
+  --sha SHA              reviewed commit (default: a complete kit's pinned head,
+                         else /tmp/head_sha.txt, else git HEAD; required for a
+                         PR other than the thread's when no kit exists)
   --pr N                 pull request number (default PR_NUMBER/THREAD_NUMBER)
   --repo OWNER/REPO      default GH_REPO/GITHUB_REPOSITORY
   --diff FILE            patch used for inline validation (default: discovery)
@@ -22,13 +24,13 @@ usage: post-review.sh <body.md> <comments.json> --event COMMENT|APPROVE|REQUEST_
 EOF
 }
 
-EVENT=""; SHA_ARG=""; PR=""; REPO=""; DIFF_PATH=""; DRY=0; ALLOW=0; VALIDATE=1
+EVENT=""; SHA_ARG=""; PR=""; REPO=""; DIFF_PATH=""; DRY=0; ALLOW=0; VALIDATE=1; PR_EXPLICIT=0
 POS=()
 while [ $# -gt 0 ]; do
   case "$1" in
     --event) EVENT=${2:?}; shift 2 ;;
     --sha) SHA_ARG=${2:?}; shift 2 ;;
-    --pr) PR=${2:?}; shift 2 ;;
+    --pr) PR=${2:?}; PR_EXPLICIT=1; shift 2 ;;
     --repo) REPO=${2:?}; shift 2 ;;
     --diff) DIFF_PATH=${2:?}; shift 2 ;;
     --no-validate) VALIDATE=0; shift ;;
@@ -47,7 +49,23 @@ case "$EVENT" in COMMENT|APPROVE|REQUEST_CHANGES) ;; *) die "invalid --event: $E
 require_file "$BODY"
 require_file "$COMMENTS"
 REPO=${REPO:-$(repo_or_die)}
-PR=$(num_or_die "${PR:-$(pr_default)}" PR)
+prthread=$(pr_default)
+PR=$(num_or_die "${PR:-$prthread}" PR)
+# A complete kit for this PR pins its own head; prefer it over the thread's
+# /tmp/head_sha.txt so a review of another PR cannot post at the wrong commit.
+if [ -z "$SHA_ARG" ] && [ "$(cat "/tmp/kit/$PR/repo.txt" 2>/dev/null)" = "$REPO" ] && [ -f "/tmp/kit/$PR/.complete" ] && [ -f "/tmp/kit/$PR/head_sha.txt" ]; then
+  SHA_ARG=$(cat "/tmp/kit/$PR/head_sha.txt")
+fi
+if [ -z "$SHA_ARG" ] && [ "$PR_EXPLICIT" = 1 ] && [ "$PR" != "$prthread" ]; then
+  die "no reviewed SHA for PR #$PR: run the review kit or pass --sha"
+fi
+# Likewise for inline validation: a cross-PR review must validate against the
+# kit's diff, not an ambient DIFF_FILE_PATH for the thread's PR.
+if [ -z "$DIFF_PATH" ] && [ "$PR" != "$prthread" ] && [ "$(cat "/tmp/kit/$PR/repo.txt" 2>/dev/null)" = "$REPO" ] && [ -f "/tmp/kit/$PR/.complete" ]; then
+  for cand in full_diff.patch incremental_diff.patch; do
+    if [ -f "/tmp/kit/$PR/$cand" ]; then DIFF_PATH="/tmp/kit/$PR/$cand"; break; fi
+  done
+fi
 SHA=$(sha_resolve "$SHA_ARG" "$ALLOW")
 
 jq -e 'type == "array"' "$COMMENTS" >/dev/null 2>&1 \

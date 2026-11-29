@@ -182,12 +182,14 @@ done
 
 # ---- 4. skills: inline delivery, install, gating, fail-closed ------------
 # One body per skill, two deliveries: inline in the lanes that always need it
-# (issue analysis, first review, the manage set) and an installed skill in the
-# lanes that need it only sometimes. Everything here is structural.
+# (issue analysis, every review context, the manage set) and an installed
+# skill in the conversational lane, where grades come up sometimes. A review
+# that must grade can never depend on loading a skill. Everything here is
+# structural.
 SKILLS_SRC=".github/prompts/skills"
-check "skills: the labels skill is declared inline where grades are always owed" "4" \
+check "skills: the labels skill is declared inline where grades are always owed" "6" \
   "$(grep -l '^inline:labels$' .github/prompts/manifests/*.manifest | wc -l | tr -d ' ')"
-check "skills: the labels skill is installed where grades come up sometimes" "3" \
+check "skills: the labels skill is installed where grades come up sometimes" "1" \
   "$(grep -l '^skill:labels$' .github/prompts/manifests/*.manifest | wc -l | tr -d ' ')"
 check "skills: neither compliance lane carries label machinery" "0" \
   "$(grep -l 'labels' .github/prompts/manifests/compliance-*.manifest 2>/dev/null | wc -l | tr -d ' ')"
@@ -260,6 +262,77 @@ printf 'skill:nope\n' > "$TMP/sb/manifests/zz-skill.manifest"
 SKILLS_DIR="$TMP/sb/skills-out" SKILLS_INSTALL=1 bash "$TMP/sb/assemble-prompt.sh" zz-skill >/dev/null 2>&1
 check "skills: a missing skill fails closed" "1" "$?"
 rm -rf "$TMP/sb"
+
+# ---- 6. prompt platform contracts (2026-11-28 trim batch) ----------------
+# Self-review tone is appended only when the PR author is one of the agent's
+# identities; it is never a manifest part.
+check "self-review: tone is not a manifest part" "0" \
+  "$(grep -l '^self-review-tone$' .github/prompts/manifests/*.manifest | wc -l | tr -d ' ')"
+check "self-review: the append fragment exists" yes \
+  "$([ -f .github/prompts/appends/self-review-tone.md ] && echo yes || echo no)"
+check "self-review: the assembly step recomputes after bot-config" yes \
+  "$(bc=$(grep -n 'bash /tmp/bot-config.sh' .github/workflows/pr-review.yml | tail -1 | cut -d: -f1); rc=$(grep -n 'review_is_self=false' .github/workflows/pr-review.yml | tail -1 | cut -d: -f1); ap=$(grep -n 'cat /tmp/appends/self-review-tone.md' .github/workflows/pr-review.yml | tail -1 | cut -d: -f1); [ -n "$bc" ] && [ -n "$rc" ] && [ -n "$ap" ] && [ "$bc" -lt "$rc" ] && [ "$rc" -lt "$ap" ] && grep -q 'author_lc=' .github/workflows/pr-review.yml && grep -q 'map(ascii_downcase) | index(\$a) != null' .github/workflows/pr-review.yml && echo yes || echo no)"
+check "self-review: the workflow appends only under the true branch" yes \
+  "$(grep -A2 'if \[ "\$review_is_self" = "true" \]' .github/workflows/pr-review.yml | grep -q 'cat /tmp/appends/self-review-tone.md' && echo yes || echo no)"
+check "self-review: the kit computes the same check" yes \
+  "$(grep -q 'PR_IS_SELF=true' .github/scripts/generate-review-kit.sh && grep -q 'map(ascii_downcase) | index(\$a) != null' .github/scripts/generate-review-kit.sh && echo yes || echo no)"
+check "self-review: the kit fails closed when the append is missing" yes \
+  "$(grep -q 'KIT ERROR: self-review tone append missing' .github/scripts/generate-review-kit.sh && echo yes || echo no)"
+check "self-review: the kit appends only when true" yes \
+  "$(grep -A3 'if \[ "\$PR_IS_SELF" = "true" \]' .github/scripts/generate-review-kit.sh | grep -q 'KIT ERROR: self-review tone append missing' && echo yes || echo no)"
+check "self-review: the append is staged in every lane that needs it" "3" \
+  "$(grep -l 'cp -r .github/prompts/appends /tmp/appends' .github/workflows/pr-review.yml .github/workflows/bot-reply.yml .github/workflows/bot-reply-guest.yml | wc -l | tr -d ' ')"
+check "self-review: a bot author matches the identity set (mixed case)" yes \
+  "$(printf '["Mirrobot-Agent","mirrobot-agent[bot]"]' | jq -e --arg a mirrobot-agent 'map(ascii_downcase) | index($a) != null' >/dev/null 2>&1 && echo yes || echo no)"
+check "self-review: a human author does not" no \
+  "$(printf '["Mirrobot-Agent","mirrobot-agent[bot]"]' | jq -e --arg a octocat 'map(ascii_downcase) | index($a) != null' >/dev/null 2>&1 && echo yes || echo no)"
+
+# Structural removals and moves of the trim batch.
+check "trim: role, tools, feedback, iteration and context parts are gone" "0" \
+  "$(ls .github/prompts/parts/role.md .github/prompts/parts/tools.md .github/prompts/parts/feedback-philosophy.md .github/prompts/parts/iteration.md .github/prompts/parts/context-intensive.md .github/prompts/parts/opinion-mode.md .github/prompts/parts/reactions.md 2>/dev/null | wc -l | tr -d ' ')"
+check "trim: the working-style part replaces iteration and context" yes \
+  "$([ -f .github/prompts/parts/working-style.md ] && [ "$(grep -l '^working-style$' .github/prompts/manifests/*.manifest | wc -l | tr -d ' ')" = "7" ] && echo yes || echo no)"
+check "trim: severity is not loaded by the on-demand sets" "0" \
+  "$(cat .github/prompts/manifests/agentlib-*.manifest .github/prompts/manifests/review-*-instructions.manifest | tr -d '\r' | grep -cx 'severity' || true)"
+check "request: both conversational manifests carry the trigger message once, right after the identity" "2" \
+  "$(for m in bot-reply bot-reply-guest; do f=.github/prompts/manifests/$m.manifest; [ "$(grep -cx 'trigger-message' "$f" | tr -d ' ')" = 1 ] && [ "$(grep -n '^thread-identity$' "$f" | cut -d: -f1)" -gt 0 ] && [ "$(grep -A1 '^thread-identity$' "$f" | tail -1 | tr -d '\r')" = trigger-message ] && echo x; done | wc -l | tr -d ' ')"
+check "request: neither conversational mission repeats the request body" "0" \
+  "$(cat .github/prompts/parts/mission-agent.md .github/prompts/parts/mission-guest.md | grep -c 'NEW_COMMENT_BODY' || true)"
+check "request: both missions point the request ahead of the thread context" "2" \
+  "$(grep -l 'request at the top of this prompt' .github/prompts/parts/mission-agent.md .github/prompts/parts/mission-guest.md | wc -l | tr -d ' ')"
+check "threads: both missions teach the inline review-thread reply" "2" \
+  "$(grep -l 'post-inline-reply.sh' .github/prompts/parts/mission-agent.md .github/prompts/parts/mission-guest.md | wc -l | tr -d ' ')"
+check "ack: the first-review protocol keeps its ack alive" yes \
+  "$(grep -q 'edit it at each genuine milestone' .github/prompts/parts/protocol-first.md && echo yes || echo no)"
+check "ack: issue triage keeps its welcome ack and edits it when work runs long" yes \
+  "$(grep -q 'edit that same comment with a progress line' .github/prompts/parts/mission-analyst.md && echo yes || echo no)"
+check "ack: follow-up reviews post no ack" yes \
+  "$(grep -q 'Do NOT post an acknowledgment' .github/prompts/parts/protocol-followup.md && echo yes || echo no)"
+check "ack: discussion and inline threads are one edited comment, home included" yes \
+  "$(grep -q 'home included' .github/prompts/parts/communication.md && echo yes || echo no)"
+check "ack: conversation leaves the shape to the agent" yes \
+  "$(grep -q 'an ack and a separate deliverable, or one post that is the answer' .github/prompts/parts/communication.md && echo yes || echo no)"
+check "trim: compliance keeps its review memory" "2" \
+  "$(for m in .github/prompts/manifests/compliance-*.manifest; do grep -qx 'previous-reviews' "$m" && grep -qx 'agent-review-history' "$m" && echo x; done | wc -l | tr -d ' ')"
+
+# Moves to skills.
+check "skills: opinion is a skill in both conversational lanes" yes \
+  "$(grep -qx 'skill:opinion' .github/prompts/manifests/bot-reply.manifest && grep -qx 'skill:opinion' .github/prompts/manifests/bot-reply-guest.manifest && echo yes || echo no)"
+check "skills: reactions is a skill where reactions are offered" yes \
+  "$(for m in bot-reply bot-reply-guest issue-comment; do grep -qx 'skill:reactions' ".github/prompts/manifests/$m.manifest" || exit 1; done && echo yes || echo no)"
+check "skills: opinion and reactions have a meta, framing and body" yes \
+  "$(for s in opinion reactions; do for f in meta.yml framing-skill.md body.md; do [ -f ".github/prompts/skills/$s/$f" ] || exit 1; done; done && echo yes || echo no)"
+
+# Correctness fixes pinned structurally.
+check "fix: post-comment prints the comment id" yes \
+  "$(grep -q 'comment_id=' .github/scripts/post/post-comment.sh && echo yes || echo no)"
+mkdir -p "$TMP/ghbin"
+printf '#!/usr/bin/env bash\necho "https://github.com/Own/repo/issues/42#issuecomment-123456"\n' > "$TMP/ghbin/gh"
+chmod +x "$TMP/ghbin/gh"
+printf 'body\n' > "$TMP/body.md"
+pc_out=$(PATH="$TMP/ghbin:$PATH" bash .github/scripts/post/post-comment.sh 42 "$TMP/body.md" --repo Own/repo --no-footer 2>&1)
+check "fix: post-comment extracts the id from the URL" "comment_id=123456" \
+  "$(printf '%s\n' "$pc_out" | grep '^comment_id=')"
 
 # prune superseded prompt-cache generations (keep only the current key)
 ls -dt "$FIXROOT"/prompts-* 2>/dev/null | awk 'NR>1' | xargs -r rm -rf

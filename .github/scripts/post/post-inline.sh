@@ -11,7 +11,9 @@ usage: post-inline.sh <path> <line> <body.md> [options]
        post-inline.sh <path> --file-level <body.md> [options]
   --start-line N     multi-line range start (line is the range end)
   --side RIGHT|LEFT  diff side (default RIGHT)
-  --sha SHA          commit id (default /tmp/head_sha.txt, else git HEAD)
+  --sha SHA          commit id (default: a complete kit's pinned head, else
+                     /tmp/head_sha.txt, else git HEAD; required for a PR other
+                     than the thread's when no kit exists)
   --pr N             pull request number (default PR_NUMBER/THREAD_NUMBER)
   --repo OWNER/REPO  default GH_REPO/GITHUB_REPOSITORY
   --diff FILE        patch used for validation (default: discovery)
@@ -22,7 +24,7 @@ EOF
 }
 
 LINE=""; START=""; SIDE="RIGHT"; SHA_ARG=""; PR=""; REPO=""; DIFF_PATH=""
-DRY=0; ALLOW=0; VALIDATE=1; FILE_LEVEL=0
+DRY=0; ALLOW=0; VALIDATE=1; FILE_LEVEL=0; PR_EXPLICIT=0
 POS=()
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -30,7 +32,7 @@ while [ $# -gt 0 ]; do
     --start-side) SIDE_START=${2:?}; shift 2 ;;
     --side) SIDE=${2:?}; shift 2 ;;
     --sha) SHA_ARG=${2:?}; shift 2 ;;
-    --pr) PR=${2:?}; shift 2 ;;
+    --pr) PR=${2:?}; PR_EXPLICIT=1; shift 2 ;;
     --repo) REPO=${2:?}; shift 2 ;;
     --diff) DIFF_PATH=${2:?}; shift 2 ;;
     --no-validate) VALIDATE=0; shift ;;
@@ -57,7 +59,19 @@ case "$SIDE" in RIGHT|LEFT) ;; *) die "--side must be RIGHT or LEFT: $SIDE" ;; e
 require_file "$BODY"
 [ -n "$PATH_ARG" ] || die "path is required"
 REPO=${REPO:-$(repo_or_die)}
-PR=$(num_or_die "${PR:-$(pr_default)}" PR)
+prthread=$(pr_default)
+PR=$(num_or_die "${PR:-$prthread}" PR)
+if [ -z "$SHA_ARG" ] && [ "$(cat "/tmp/kit/$PR/repo.txt" 2>/dev/null)" = "$REPO" ] && [ -f "/tmp/kit/$PR/.complete" ] && [ -f "/tmp/kit/$PR/head_sha.txt" ]; then
+  SHA_ARG=$(cat "/tmp/kit/$PR/head_sha.txt")
+fi
+if [ -z "$SHA_ARG" ] && [ "$PR_EXPLICIT" = 1 ] && [ "$PR" != "$prthread" ]; then
+  die "no reviewed SHA for PR #$PR: run the review kit or pass --sha"
+fi
+if [ -z "$DIFF_PATH" ] && [ "$PR" != "$prthread" ] && [ "$(cat "/tmp/kit/$PR/repo.txt" 2>/dev/null)" = "$REPO" ] && [ -f "/tmp/kit/$PR/.complete" ]; then
+  for cand in full_diff.patch incremental_diff.patch; do
+    if [ -f "/tmp/kit/$PR/$cand" ]; then DIFF_PATH="/tmp/kit/$PR/$cand"; break; fi
+  done
+fi
 SHA=$(sha_resolve "$SHA_ARG" "$ALLOW")
 
 if [ "$VALIDATE" = 1 ]; then

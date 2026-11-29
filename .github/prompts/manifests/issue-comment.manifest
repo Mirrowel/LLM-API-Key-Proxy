@@ -4,15 +4,12 @@ on-topic-guardrail
 scope-of-action
 identity
 voice
-role
 tool-restrictions
-tools
 posting
 communication
-reactions
 error-handling
-iteration
-context-intensive
+working-style
+skill:reactions
 mission-analyst
 severity
 inline:labels
