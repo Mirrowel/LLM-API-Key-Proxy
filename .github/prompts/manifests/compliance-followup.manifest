@@ -1,5 +1,5 @@
-thread-identity
-trigger-message
+compliance-facts
+compliance-rules
 on-topic-guardrail
 scope-of-action
 identity
@@ -7,9 +7,13 @@ voice
 tool-restrictions
 error-handling
 working-style
-previous-reviews
-agent-review-history
-thread-context
 mission-compliance
 severity
 protocol-compliance-followup
+context-backup
+user:trigger-message
+user:previous-reviews
+user:agent-review-history
+user:compliance-history
+user:thread-context
+user:compliance-context

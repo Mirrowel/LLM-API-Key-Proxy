@@ -4,17 +4,22 @@
 #
 # Usage:
 #   assemble-prompt.sh <manifest-name>     print the assembled prompt to stdout
+#   assemble-prompt.sh --system <name>     print only the standing-orders parts
+#   assemble-prompt.sh --user <name>       print only the per-turn data parts
 #   assemble-prompt.sh --list              list manifests, parts and skills
 #   assemble-prompt.sh --verify            check every manifest declaration,
 #                                          no orphan parts, no duplicate headings
 #
 # Manifest lines:
 #   <part>              inject prompts/parts/<part>.md at this position
+#   user:<part>         same, but only in the per-turn data channel; the
+#                       system channel (--system) leaves it out
 #   inline:<skill>      inject the skill's inline framing + shared body
 #   skill:<skill>       install the skill for this run and route to it
 #   skill:<skill>!      as above, but required: the load report warns when the
 #                       agent never loads it
-#   Blank lines and #-comments are ignored.
+#   Blank lines and #-comments are ignored. The default (no --system/--user)
+#   prints every line in manifest order, which is the stateless prompt.
 #
 # Skills live under prompts/skills/<skill>/ as four pieces so one body serves
 # both deliveries and cannot drift:
@@ -87,8 +92,8 @@ manifest_lines() { # manifest-file -> non-comment lines
   grep -v '^\s*$' "$1" | grep -v '^\s*#' | sed 's/\r$//'
 }
 
-manifest_parts() { # manifest-file -> plain part names only
-  manifest_lines "$1" | grep -v '^inline:' | grep -v '^skill:' | sed 's/\.md$//'
+manifest_parts() { # manifest-file -> plain part names only (both channels)
+  manifest_lines "$1" | grep -v '^inline:' | grep -v '^skill:' | sed 's/^user://; s/\.md$//'
 }
 
 manifest_inline() { # manifest-file -> inline skill names
@@ -186,10 +191,13 @@ verify() {
   [ "$FAIL" -eq 0 ] && echo "verify: OK" || exit 1
 }
 
+CHANNEL=all
 case "${1:-}" in
   --list) list; exit 0 ;;
   --verify) verify; exit 0 ;;
-  "") echo "usage: $0 <manifest-name> | --list | --verify" >&2; exit 2 ;;
+  --system) CHANNEL=system; shift ;;
+  --user) CHANNEL=user; shift ;;
+  "") echo "usage: $0 <manifest-name> | --system <name> | --user <name> | --list | --verify" >&2; exit 2 ;;
 esac
 
 NAME="${1%.manifest}"
@@ -251,8 +259,16 @@ fi
 
 # --- pass 2: emit the prompt ------------------------------------------------
 first=1
-while IFS= read -r line; do
-  [ -n "$line" ] || continue
+while IFS= read -r raw; do
+  [ -n "$raw" ] || continue
+  ch=system
+  line=$raw
+  case "$raw" in
+    user:*) ch=user; line=${raw#user:} ;;
+  esac
+  if [ "$CHANNEL" != all ] && [ "$CHANNEL" != "$ch" ]; then
+    continue
+  fi
   case "$line" in
     inline:*)
       sname=${line#inline:}

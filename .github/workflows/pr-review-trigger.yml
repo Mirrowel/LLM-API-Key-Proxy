@@ -130,6 +130,9 @@ jobs:
         env:
           ACTION: ${{ github.event.action }}
           DRAFT: ${{ github.event.pull_request.draft }}
+          # REVIEW_DRAFT_PRS=true makes draft PRs reviewable on creation
+          # (and on label-driven syncs); default reviews only non-drafts.
+          REVIEW_DRAFT_PRS: ${{ vars.REVIEW_DRAFT_PRS || 'false' }}
           LABELS_JSON: ${{ toJSON(github.event.pull_request.labels) }}
           # Empty for non-review_requested events; the requested reviewer's
           # login otherwise (checked against our identity family below).
@@ -140,7 +143,11 @@ jobs:
           BOT_NAMES_JSON: ${{ vars.BOT_IDENTITIES || 'mirrobot-agent, mirrobot-agent[bot]' }}
         run: |
           review=false
-          if [ "$DRAFT" != "true" ]; then
+          reviewable=true
+          if [ "$DRAFT" = "true" ] && [ "$REVIEW_DRAFT_PRS" != "true" ]; then
+            reviewable=false
+          fi
+          if [ "$reviewable" = "true" ]; then
             case "$ACTION" in
               opened|ready_for_review|reopened)
                 review=true
@@ -208,6 +215,8 @@ jobs:
           DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
           AGENT_PAUSED: ${{ vars.AGENT_PAUSED }}
           AGENT_PAUSED_PARTS_JSON: ${{ vars.AGENT_PAUSED_PARTS_JSON || '' }}
+          ACTOR_LOGIN: ${{ github.event.sender.login }}
+          PR_AUTHOR: ${{ github.event.pull_request.user.login }}
         run: |
           if [ "$AGENT_PAUSED" = "true" ]; then
             echo "::notice::Agent is paused (AGENT_PAUSED=true) - review dispatch suppressed; pending compliance status keeps blocking merges."
@@ -227,18 +236,26 @@ jobs:
               exit 0
             fi
           fi
+          case "$ACTION" in
+            synchronize) REASON=sync ;;
+            review_requested) REASON=review_requested ;;
+            *) REASON=review ;;
+          esac
+          ACTOR="$ACTOR_LOGIN"; [ -n "$ACTOR" ] || ACTOR="$PR_AUTHOR"
           for attempt in 1 2 3; do
-            if gh workflow run pr-review.yml \
+            if gh workflow run thread-turn.yml \
               --repo "$GITHUB_REPOSITORY" \
               --ref "$DEFAULT_BRANCH" \
-              -f prNumber="$PR_NUMBER" \
-              -f triggerAction="$ACTION" \
-              -f source=stub; then
-              echo "review dispatched for PR #$PR_NUMBER ($ACTION) on $DEFAULT_BRANCH (attempt $attempt)"
+              -f threadType=pr \
+              -f threadNumber="$PR_NUMBER" \
+              -f reason="$REASON" \
+              -f event="$ACTION" \
+              -f actor="$ACTOR"; then
+              echo "review dispatched for PR #$PR_NUMBER ($ACTION -> $REASON) on $DEFAULT_BRANCH (attempt $attempt)"
               exit 0
             fi
             echo "dispatch failed (attempt $attempt) - retrying after backoff"
             [ "$attempt" -lt 3 ] && sleep $(( attempt * 5 ))
           done
-          echo "::error::Could not dispatch PR Review for PR #$PR_NUMBER after 3 attempts."
+          echo "::error::Could not dispatch the thread agent for PR #$PR_NUMBER after 3 attempts."
           exit 1

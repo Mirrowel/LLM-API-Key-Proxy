@@ -1,0 +1,37 @@
+# Compliance rule documents.
+#
+# The compliance check audits a PR against these documents. Rule prose lives
+# in markdown files anywhere in the repository; this file names them, groups
+# them, and scopes each group to the files it governs. The file is read from
+# the default branch, never from the PR, so a PR cannot redefine the rules it
+# is judged by; the audit's base version wins and an edit to this file or a
+# rule document is itself a finding.
+#
+# Each [[document]] requires:
+#   name         unique, human-readable group name
+#   path         repository-relative markdown file (no absolute paths, no ..)
+#                or `instructions = """..."""` for a short inline rule
+#   apply_to     optional list of globs matched against changed files.
+#                A document without apply_to always applies.
+#
+# Change these files like policy: deliberately, with a reason, and with a
+# maintainer's review.
+
+[[document]]
+name = "Agent platform"
+apply_to = [".github/workflows/*.yml", ".github/actions/**/*.yml"]
+path = ".github/compliance/agent-platform.md"
+
+[[document]]
+name = "Prompts and scripts"
+apply_to = [".github/prompts/**", ".github/scripts/**"]
+path = ".github/compliance/prompts-and-scripts.md"
+
+[[document]]
+name = "Documentation"
+apply_to = ["README.md", "docs/**/*.md"]
+path = ".github/compliance/documentation.md"
+
+[[document]]
+name = "Repository practices"
+path = ".github/compliance/repository-practices.md"

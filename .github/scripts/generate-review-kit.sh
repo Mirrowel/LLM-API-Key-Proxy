@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # generate-review-kit.sh — self-serve review context kit for ANY PR in this repo.
 #
-# Called by the bot-reply workflow (pre-session, for the thread's PR) AND by
+# Called by the thread-turn workflow (pre-session, for the thread's PR) AND by
 # the agent itself (any PR number, from any thread - "review PR #42" asked in
 # an unrelated issue works identically). Generates everything a review needs:
 #   - review type (FIRST / FOLLOW-UP) from THIS agent's last review marker
@@ -20,7 +20,8 @@
 #   files   : /tmp/kit/<pr>/... (diffs, head_sha.txt; context.env exists
 #            only transiently during generation and is deleted after the
 #            review-memory extraction),
-#             /tmp/instructions/review-{first,followup}.md + review-memory.md
+#             /tmp/instructions/review.md + review-memory.md, and
+#             /tmp/kit/<pr>/meta.txt (type, head, last reviewed, diff paths)
 #             (kit writes these for the TARGET pr - re-run the kit to switch)
 #   stdout  : KIT RESULT summary (type + paths + sizes) - the caller reads
 #             this to decide which instruction file to load
@@ -279,16 +280,17 @@ if [ -f /tmp/assemble-prompt.sh ]; then
   bash /tmp/assemble-prompt.sh review-memory-instructions \
     | PREVIOUS_BOT_REVIEWS="$PREVIOUS_BOT_REVIEWS" AGENT_REVIEW_HISTORY="$AGENT_REVIEW_HISTORY" \
       PR_NUMBER="$PR" GITHUB_REPOSITORY="$REPO" envsubst "$RVARS" > /tmp/instructions/review-memory.md
-  SKILLS_ENVSUBST="$RVARS" SKILL_INSTALL_SKIP="$SKILL_SKIP" bash /tmp/assemble-prompt.sh review-first-instructions \
-    | REVIEW_TYPE=FIRST DIFF_FILE_PATH="$FULL_DIFF" INCREMENTAL_DIFF_PATH="" LAST_REVIEWED_SHA="" \
+  # ONE review instruction pack, for BOTH review types. The protocol reads
+  # the type from the kit meta; first vs follow-up shapes are inside.
+  REVIEW_DIFF="$FULL_DIFF"
+  if [ "$REVIEW_TYPE" = "FOLLOW-UP" ] && [ -n "${INCREMENTAL_DIFF:-}" ]; then
+    REVIEW_DIFF="$INCREMENTAL_DIFF"
+  fi
+  SKILLS_ENVSUBST="$RVARS" SKILL_INSTALL_SKIP="$SKILL_SKIP" bash /tmp/assemble-prompt.sh agentlib-review \
+    | REVIEW_TYPE="$REVIEW_TYPE" DIFF_FILE_PATH="$REVIEW_DIFF" INCREMENTAL_DIFF_PATH="${INCREMENTAL_DIFF:-}" LAST_REVIEWED_SHA="${LAST_REVIEWED_SHA:-}" \
       PR_HEAD_SHA="$PR_HEAD_SHA" PREVIOUS_BOT_REVIEWS="$PREVIOUS_BOT_REVIEWS" AGENT_REVIEW_HISTORY="$AGENT_REVIEW_HISTORY" \
       PR_NUMBER="$PR" GITHUB_REPOSITORY="$REPO" PR_AUTHOR="$PR_AUTHOR" PULL_REQUEST_CONTEXT="$PULL_REQUEST_CONTEXT" \
-      envsubst "$RVARS" > /tmp/instructions/review-first.md
-  SKILLS_ENVSUBST="$RVARS" SKILL_INSTALL_SKIP="$SKILL_SKIP" bash /tmp/assemble-prompt.sh review-followup-instructions \
-    | REVIEW_TYPE="FOLLOW-UP" DIFF_FILE_PATH="${INCREMENTAL_DIFF:-$FULL_DIFF}" INCREMENTAL_DIFF_PATH="${INCREMENTAL_DIFF:-}" LAST_REVIEWED_SHA="${LAST_REVIEWED_SHA:-}" \
-      PR_HEAD_SHA="$PR_HEAD_SHA" PREVIOUS_BOT_REVIEWS="$PREVIOUS_BOT_REVIEWS" AGENT_REVIEW_HISTORY="$AGENT_REVIEW_HISTORY" \
-      PR_NUMBER="$PR" GITHUB_REPOSITORY="$REPO" PR_AUTHOR="$PR_AUTHOR" PULL_REQUEST_CONTEXT="$PULL_REQUEST_CONTEXT" \
-      envsubst "$RVARS" > /tmp/instructions/review-followup.md
+      envsubst "$RVARS" > /tmp/instructions/review.md
   # GUEST ADDENDUM (kit-side, durable): the review instruction sets are
   # assembled from the same manifests for BOTH lanes, so they carry home
   # phrasing (scope-of-action ladder, APPROVE/REQUEST_CHANGES events).
@@ -298,7 +300,7 @@ if [ -f /tmp/assemble-prompt.sh ]; then
   # single-source (live-symmetry: the workflow used to do this; the kit
   # doing it survives agent re-runs).
   if [ "$GUEST_SESSION" = 1 ]; then
-    for rf in /tmp/instructions/review-first.md /tmp/instructions/review-followup.md; do
+    for rf in /tmp/instructions/review.md; do
       [ -f "$rf" ] || continue
       printf '%s\n' "" "---" \
         "## GUEST SESSION ADDENDUM (overrides anything above that conflicts)" "" \
@@ -322,7 +324,7 @@ if [ -f /tmp/assemble-prompt.sh ]; then
       echo "KIT ERROR: self-review tone append missing (/tmp/appends/self-review-tone.md)"
       exit 1
     fi
-    for rf in /tmp/instructions/review-first.md /tmp/instructions/review-followup.md; do
+    for rf in /tmp/instructions/review.md; do
       [ -f "$rf" ] || continue
       printf '\n' >> "$rf"
       cat /tmp/appends/self-review-tone.md >> "$rf"
@@ -331,12 +333,6 @@ if [ -f /tmp/assemble-prompt.sh ]; then
 else
   echo "KIT ERROR: /tmp/assemble-prompt.sh not present - trusted prompt artifacts missing"
   exit 1
-fi
-
-if [ "$REVIEW_TYPE" = "FOLLOW-UP" ]; then
-  INSTR_NAME="review-followup"
-else
-  INSTR_NAME="review-first"
 fi
 
 # --- result -----------------------------------------------------------------
@@ -352,10 +348,22 @@ diff_desc() { # $1 diff file -> "N lines" or "N parts (index; original M bytes)"
 # same-numbered PR in another repository from reusing this kit.
 printf '%s\n' "$PR_HEAD_SHA" > "$KIT_DIR/head_sha.txt"
 printf '%s\n' "$REPO" > "$KIT_DIR/repo.txt"
+{
+  printf 'pr: %s\n' "$PR"
+  printf 'repo: %s\n' "$REPO"
+  printf 'review_type: %s\n' "$REVIEW_TYPE"
+  if [ "$REVIEW_TYPE" = "FOLLOW-UP" ]; then printf 'first_review: false\n'; else printf 'first_review: true\n'; fi
+  printf 'head: %s\n' "$PR_HEAD_SHA"
+  printf 'last_reviewed: %s\n' "${LAST_REVIEWED_SHA:-none}"
+  printf 'full_diff: %s\n' "$FULL_DIFF"
+  printf 'incremental_diff: %s\n' "${INCREMENTAL_DIFF:-none}"
+  printf 'base: %s\n' "$PR_BASE"
+  printf 'author: %s\n' "$PR_AUTHOR"
+} > "$KIT_DIR/meta.txt"
 : > "$KIT_DIR/.complete"
 echo "KIT RESULT (PR #$PR):"
 echo "  Review type:      $REVIEW_TYPE$([ -n "${LAST_REVIEWED_SHA:-}" ] && echo " (last reviewed: ${LAST_REVIEWED_SHA:0:12})")"
-echo "  Instructions:     /tmp/instructions/$INSTR_NAME.md"
+echo "  Instructions:     /tmp/instructions/review.md"
 echo "  Review memory:    /tmp/instructions/review-memory.md"
 echo "  Full diff:        $FULL_DIFF ($(diff_desc "$FULL_DIFF"))"
 [ -n "$INCREMENTAL_DIFF" ] && echo "  Incremental diff: $INCREMENTAL_DIFF ($(diff_desc "$INCREMENTAL_DIFF"))"

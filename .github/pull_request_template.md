@@ -12,8 +12,7 @@
 
 ## Checklist
 - [ ] I have tested these changes locally
-- [ ] I have added license headers to new files (LGPL for library, MIT for proxy)
-- [ ] I have updated documentation (README/DOCUMENTATION.md) if needed
+- [ ] I have updated documentation if needed
 
 ## Related issue
 <!-- Contributes to an open issue? Type "Closes #123" (or Fixes/Resolves) — it links both ways and auto-closes on merge. Delete this section if none. -->

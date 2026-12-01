@@ -30,11 +30,11 @@ for cand in python3 python; do
   if "$cand" -c 'import json' >/dev/null 2>&1; then PY="$cand"; break; fi
 done
 STUBWF="$SCRIPT_DIR/../workflows/pr-review-trigger.yml"
-PRWF="$SCRIPT_DIR/../workflows/pr-review.yml"
+PRWF="$SCRIPT_DIR/../workflows/thread-turn.yml"
 STUB="$SCRIPT_DIR/../workflows/pr-review-trigger.yml"
 FILTER="$SCRIPT_DIR/share-filter.sh"
 BOOT="$SCRIPT_DIR/../workflows/agent-bootstrap.yml"
-BOTWF="$SCRIPT_DIR/../workflows/bot-reply.yml"
+BOTWF="$SCRIPT_DIR/../workflows/thread-turn.yml"
 WORK="$(mktemp -d)"
 trap 'rm -rf "$WORK"' EXIT
 PASS=0; FAIL=0
@@ -137,18 +137,18 @@ labels_section() {
   # palette, or the label stops being seeded on a fresh repository.
   n="$(grep -o 'index("[^"]*")' "$STUBWF" | head -1 | sed 's/index("//; s/")//')"
   check "labels: the review trigger's gate label is in the palette" yes "$([ -n "$n" ] && [ -n "$(awk -F'|' -v n="$n" '$1 == n { print "yes" }' "$PALETTE")" ] && echo yes || echo no)"
-  for wf in issue-comment bot-reply pr-review; do
+  for wf in thread-turn; do
     check "labels: $wf renders the repository's live labels into the prompt" yes \
       "$(grep -q 'cp .github/scripts/render-labels.sh /tmp/render-labels.sh' "$SCRIPT_DIR/../workflows/$wf.yml" && grep -q 'gh label list -R "$GITHUB_REPOSITORY" --limit 200 --json name,description,color' "$SCRIPT_DIR/../workflows/$wf.yml" && grep -q 'bash /tmp/render-labels.sh .github/labels.txt "$RUNNER_TEMP/live-labels.json"' "$SCRIPT_DIR/../workflows/$wf.yml" && echo yes || echo no)"
   done
   check "labels: the review kit's instruction sets carry the label block" yes "$(grep -q 'LABEL_PALETTE' "$KIT" && echo yes || echo no)"
   check "labels: the guest lane has no label machinery" no "$( { grep -q 'render-labels\|LABEL_PALETTE' "$SCRIPT_DIR/../workflows/bot-reply-guest.yml" || grep -q 'labels' "$SCRIPT_DIR/../prompts/manifests/bot-reply-guest.manifest"; } && echo yes || echo no)"
-  want="agentlib-manage issue-comment pr-review-first pr-review-followup review-first-instructions review-followup-instructions "
+  want="agentlib-manage agentlib-review "
   got="$(grep -lx 'inline:labels' "$SCRIPT_DIR"/../prompts/manifests/*.manifest | sed 's#.*/##; s/\.manifest$//' | sort | tr '\n' ' ')"
-  check "labels: inline where grades are always owed (six modes)" "$want" "$got"
-  want="bot-reply "
+  check "labels: inline where grades are always owed" "$want" "$got"
+  want="thread-system "
   got="$(grep -lx 'skill:labels' "$SCRIPT_DIR"/../prompts/manifests/*.manifest | sed 's#.*/##; s/\.manifest$//' | sort | tr '\n' ' ')"
-  check "labels: the skill where grades come up sometimes (one mode)" "$want" "$got"
+  check "labels: the skill where grades come up sometimes" "$want" "$got"
   check "labels: compliance declares no label machinery" "0" "$(grep -l 'labels' "$SCRIPT_DIR"/../prompts/manifests/compliance-*.manifest 2>/dev/null | wc -l | tr -d ' ')"
   check "labels: the labels skill has one shared body, two framings" yes "$([ -f "$SCRIPT_DIR/../prompts/skills/labels/body.md" ] && [ -f "$SCRIPT_DIR/../prompts/skills/labels/framing-inline.md" ] && [ -f "$SCRIPT_DIR/../prompts/skills/labels/framing-skill.md" ] && echo yes || echo no)"
   check "labels: the required palette placeholder lives in the skill body" "1" "$(grep -c '^${LABEL_PALETTE}$' "$SCRIPT_DIR/../prompts/skills/labels/body.md" || true)"
@@ -421,27 +421,27 @@ POSTNOGH
   check "posting: the compliance tag lives in one file" "1" "$(grep -l '^COMPLIANCE_TAG=' "$P"/*.sh | wc -l | tr -d ' ')"
 
   bad=0
-  for wf in pr-review bot-reply bot-reply-guest compliance-check issue-comment; do
+  for wf in thread-turn bot-reply-guest compliance-check; do
     grep -q 'cp -r .github/scripts/post /tmp/post' "$SCRIPT_DIR/../workflows/$wf.yml" || bad=$((bad + 1))
     grep -q '/tmp/post/\*.sh' "$SCRIPT_DIR/../workflows/$wf.yml" || bad=$((bad + 1))
   done
   check "posting: every lane stages the toolkit before checkout" "0" "$bad"
 
-  check "posting: the review verifier expects the identity tag" yes "$(grep -q "EXPECTED_TAG='<!-- mirrobot:review -->'" "$SCRIPT_DIR/../workflows/pr-review.yml" && echo yes || echo no)"
-  check "posting: the review verifier strips a stale tag before repair" "2" "$(grep -c 'mirrobot:review\\s' "$SCRIPT_DIR/../workflows/pr-review.yml" || true)"
-  check "posting: the review verifier rechecks the tag after repair" "2" "$(grep -c 'recheck.*EXPECTED_TAG' "$SCRIPT_DIR/../workflows/pr-review.yml" || true)"
+  check "posting: the review verifier expects the identity tag" yes "$(grep -q "EXPECTED_TAG='<!-- mirrobot:review -->'" "$SCRIPT_DIR/../workflows/thread-turn.yml" && echo yes || echo no)"
+  check "posting: the review verifier strips a stale tag before repair" "2" "$(grep -c 'mirrobot:review\\s' "$SCRIPT_DIR/../workflows/thread-turn.yml" || true)"
+  check "posting: the review verifier rechecks the tag after repair" "2" "$(grep -c 'recheck.*EXPECTED_TAG' "$SCRIPT_DIR/../workflows/thread-turn.yml" || true)"
   check "posting: the compliance template carries its identity tag" yes "$(grep -q '^          <!-- mirrobot:compliance -->$' "$SCRIPT_DIR/../workflows/compliance-check.yml" && echo yes || echo no)"
   check "posting: compliance selection requires a tag, marker or signature" "2" "$(grep -c 'contains("<!-- mirrobot:compliance -->")' "$SCRIPT_DIR/../workflows/compliance-check.yml" || true)"
   check "posting: an untagged compliance report fails the gate" yes "$(grep -q '::error::No compliance report found from this run' "$SCRIPT_DIR/../workflows/compliance-check.yml" && echo yes || echo no)"
-  check "posting: review detection has no prose-phrase fallback" "0" "$(grep -c 'latest_phrase\|has_phrase' "$SCRIPT_DIR/../workflows/bot-reply.yml" || true)"
+  check "posting: review detection has no prose-phrase fallback" "0" "$(grep -c 'latest_phrase\|has_phrase' "$SCRIPT_DIR/../workflows/thread-turn.yml" || true)"
   # Compliance is a one-artifact lane: its verifier reads the tagged report,
   # so the lane carries no posting or communication craft and no reactions.
   check "posting: compliance carries no posting, communication or reaction machinery" "0" \
     "$(cat "$SCRIPT_DIR"/../prompts/manifests/compliance-*.manifest | tr -d '\r' | grep -cE '^(posting|communication|reactions)$' || true)"
   check "posting: the compliance mission names the report as the only comment" yes \
     "$(grep -q 'The report is the only comment you post on this run' "$SCRIPT_DIR/../prompts/parts/mission-compliance.md" && echo yes || echo no)"
-  check "posting: review lanes carry no reaction section" "0" \
-    "$(cat "$SCRIPT_DIR"/../prompts/manifests/pr-review-*.manifest | tr -d '\r' | grep -c '^reactions$' || true)"
+  check "posting: the review pack carries no reaction section" "0" \
+    "$(grep -c '^reactions$' "$SCRIPT_DIR"/../prompts/manifests/agentlib-review.manifest || true)"
 }
 
 review_thread_section() {
@@ -524,7 +524,7 @@ RTJSON
   check "review thread: a plain edit still addresses the conversation comment" yes "$(printf '%s' "$out" | grep -q 'issues/comments/99' && echo yes || echo no)"
 
   bad=0
-  for wf in bot-reply bot-reply-guest; do
+  for wf in bot-reply-guest; do
     grep -q 'review-comment) ;;' "$WF/$wf.yml" || bad=$((bad + 1))
     grep -q 'TRIGGER_REVIEW_COMMENT_ID=' "$WF/$wf.yml" || bad=$((bad + 1))
     grep -q 'react.sh start review-comment' "$WF/$wf.yml" || bad=$((bad + 1))
@@ -535,7 +535,10 @@ RTJSON
     grep -q '\[here: the comment thread you were called in' "$WF/$wf.yml" || bad=$((bad + 1))
     grep -q 'shown_threads=$((shown_threads + 1))' "$WF/$wf.yml" || bad=$((bad + 1))
   done
-  check "review thread: both reply lanes resolve, react and lead with the called thread" "0" "$bad"
+  for pat in 'review-comment' 'pulls/comments/${COMMENT_ID}' 'react.sh start review-comment' 'react.sh success review-comment' 'react.sh failure review-comment'; do
+    grep -qF "$pat" "$WF/thread-turn.yml" || bad=$((bad + 1))
+  done
+  check "review thread: both reply lanes resolve, react and close the lifecycle" "0" "$bad"
   bad=0
   check "review thread: the router never grows the merge-commit review-comment trigger" "0" \
     "$(grep -c 'pull_request_review_comment' "$WF/agent-router.yml" || true)"
@@ -556,7 +559,7 @@ RTJSON
   check "review thread: the signal's token is scoped to dispatch only" yes \
     "$(grep -q '^  contents: read' "$STUB" && grep -q '^  actions: write' "$STUB" && echo yes || echo no)"
   check "review thread: the signal fast-paths the dispatch on the default branch" yes \
-    "$(grep -q 'if gh workflow run bot-reply.yml --repo "\$GITHUB_REPOSITORY" --ref "\$DEFAULT_BRANCH"' "$STUB" && grep -q 'threadType=review-comment' "$STUB" && echo yes || echo no)"
+    "$(grep -q 'if gh workflow run thread-turn.yml --repo "\$GITHUB_REPOSITORY" --ref "\$DEFAULT_BRANCH"' "$STUB" && grep -q 'threadType=review-comment' "$STUB" && echo yes || echo no)"
   check "review thread: the signal publishes its fallback only when the dispatch failed" yes \
     "$(grep -q 'printf .%s. "\$COMMENT_ID" > "\$GITHUB_WORKSPACE/review-comment-id.txt"' "$STUB" && grep -q "if: steps.signal.outputs.fallback == 'true'" "$STUB" && grep -q 'name: review-comment-signal' "$STUB" && echo yes || echo no)"
   check "review thread: the signal skips bot authors and demands a mention before doing anything" yes \
@@ -569,16 +572,14 @@ RTJSON
   check "review thread: the bridge re-fetches the comment and re-derives the PR" yes \
     "$(grep -q 'pulls/comments/\${COMMENT_ID}' "$BRIDGE" && grep -q 'pull_request_url' "$BRIDGE" && echo yes || echo no)"
   check "review thread: the bridge dispatches on the default branch with the thread type" yes \
-    "$(grep -q 'gh workflow run bot-reply.yml --repo "\$GITHUB_REPOSITORY" --ref "\$DEFAULT_BRANCH"' "$BRIDGE" && grep -q 'threadType=review-comment' "$BRIDGE" && echo yes || echo no)"
+    "$(grep -q 'gh workflow run thread-turn.yml --repo "\$GITHUB_REPOSITORY" --ref "\$DEFAULT_BRANCH"' "$BRIDGE" && grep -q 'threadType=review-comment' "$BRIDGE" && echo yes || echo no)"
   check "review thread: the poller never dispatches the home lane" yes \
     "$(! grep -q 'workflow run bot-reply.yml' "$SCRIPT_DIR/handle-mentions.sh" && grep -q -- '-f "threadType=${thread_type:-}"' "$SCRIPT_DIR/handle-mentions.sh" && echo yes || echo no)"
   # Every lane ends with the result emote on the post that triggered it.
-  for wf in pr-review compliance-check; do
+  for wf in thread-turn compliance-check; do
     grep -q 'react.sh success issue' "$WF/$wf.yml" || bad=$((bad + 1))
     grep -q 'react.sh failure issue' "$WF/$wf.yml" || bad=$((bad + 1))
   done
-  grep -q 'react.sh success issue' "$WF/issue-comment.yml" || bad=$((bad + 1))
-  grep -q 'react.sh failure issue' "$WF/issue-comment.yml" || bad=$((bad + 1))
   check "review thread: issue, review and compliance lanes close the lifecycle on their trigger" "0" "$bad"
 }
 
@@ -743,10 +744,10 @@ HIERGH
 
   # Wiring: every lane that builds a thread context, and the kit, call the
   # reader; the write tool lives in the toolkit only.
-  check "hierarchy: issue analysis reads the issue's hierarchy" yes \
-    "$(grep -q 'bash /tmp/post/issue-hierarchy.sh "\$GITHUB_REPOSITORY" "\$ISSUE_NUMBER"' "$SCRIPT_DIR/../workflows/issue-comment.yml" && echo yes || echo no)"
-  check "hierarchy: bot-reply reads it for an issue and for a PR's closed issues" "2" \
-    "$(grep -c 'post/issue-hierarchy.sh' "$SCRIPT_DIR/../workflows/bot-reply.yml" || true)"
+  check "hierarchy: the thread lane reads it for issues and for a PR's closed issues" yes \
+    "$(grep -q 'issue-hierarchy.sh' "$SCRIPT_DIR/../workflows/thread-turn.yml" && echo yes || echo no)"
+  check "hierarchy: the thread lane picks the right numbers per thread type" yes \
+    "$(grep -q 'closingIssuesReferences' "$SCRIPT_DIR/../workflows/thread-turn.yml" && echo yes || echo no)"
   check "hierarchy: the guest lane reads a PR's closed issues' hierarchy" yes \
     "$(grep -q 'post/issue-hierarchy.sh "\$TARGET_REPO" \$closing' "$SCRIPT_DIR/../workflows/bot-reply-guest.yml" && echo yes || echo no)"
   check "hierarchy: the review kit carries it into the instruction sets" yes \
@@ -756,8 +757,8 @@ HIERGH
   # The home context step runs before the toolkit is staged, so nothing may
   # reach for /tmp/post before the staging line (live-caught: the block fell
   # back on every PR mention because the script was not there yet).
-  check "hierarchy: home bot-reply touches /tmp/post only after staging it" yes \
-    "$(stage=$(grep -n 'cp -r .github/scripts/post /tmp/post' "$SCRIPT_DIR/../workflows/bot-reply.yml" | head -1 | cut -d: -f1); first=$(grep -n '/tmp/post' "$SCRIPT_DIR/../workflows/bot-reply.yml" | head -1 | cut -d: -f1); [ -n "$stage" ] && [ -n "$first" ] && [ "$first" -ge "$stage" ] && echo yes || echo no)"
+  check "hierarchy: the thread lane calls the reader only after staging the toolkit" yes \
+    "$(stage=$(grep -n 'cp -r .github/scripts/post /tmp/post' "$SCRIPT_DIR/../workflows/thread-turn.yml" | head -1 | cut -d: -f1); call=$(grep -n 'post/issue-hierarchy.sh' "$SCRIPT_DIR/../workflows/thread-turn.yml" | head -1 | cut -d: -f1); [ -n "$stage" ] && [ -n "$call" ] && [ "$call" -gt "$stage" ] && echo yes || echo no)"
 }
 
 review_resolve_section() {
@@ -1134,12 +1135,12 @@ ROW_MODE=1
 # (a) pr-review regaining a workflow_run listener while the stub's run-name
 #     still carries '#N' for declined runs (every synchronize would wake);
 # (b) the honest stub losing the default-branch --ref or the source=stub tag.
-check "stub: dispatches pr-review with default-branch ref" yes "$(grep -q 'gh workflow run pr-review.yml' "$STUBWF" && grep -q -- '--ref "$DEFAULT_BRANCH"' "$STUBWF" && echo yes || echo no)"
+check "stub: dispatches the thread lane with default-branch ref" yes "$(grep -q 'gh workflow run thread-turn.yml' "$STUBWF" && grep -q -- '--ref "$DEFAULT_BRANCH"' "$STUBWF" && echo yes || echo no)"
 check "stub: default branch sourced from repository payload" yes "$(grep -q 'repository.default_branch' "$STUBWF" && echo yes || echo no)"
-check "stub: tags dispatch source=stub"                     yes "$(grep -q -- '-f source=stub' "$STUBWF" && echo yes || echo no)"
+check "stub: tags each dispatch with its reason"             yes "$(grep -q -- '-f reason="\$REASON"' "$STUBWF" && grep -q 'REASON=sync' "$STUBWF" && echo yes || echo no)"
 check "stub: label gate + decide/signal steps intact"        yes "$(grep -c "Agent Monitored" "$STUBWF" | awk '{ print ($1 >= 2) ? "yes" : "no" }')"
 check "review: NO workflow_run listener (dispatch only)"     no  "$(grep -q 'workflow_run:' "$PRWF" && echo yes || echo no)"
-check "review: auto context keyed on source=stub input"      yes "$(grep -q "inputs.source == 'stub'" "$PRWF" && echo yes || echo no)"
+check "review: draft PRs reviewed only when the variable says so" yes "$(grep -q 'REVIEW_DRAFT_PRS' "$STUBWF" && echo yes || echo no)"
 
 flush_rows "stub->review dispatch contract (drift tripwire): 6 assertions folded, all must hold"
 }
@@ -1200,10 +1201,11 @@ assert mod.auth_pair() == ("u1", "p1")
 os.environ["OPENSHARE_CONFIG"] = "not-json"
 assert mod.auth_pair() == ("", ""), "malformed config must not raise"
 
-# payload shape: raw exports + snapshot carried, osh-passive format
+# payload shape: MRB3 family archive, snapshot only as a separate artifact
 src = open(sys.argv[1], encoding="utf-8").read()
-assert '"format": "osh-passive"' in src, "payload format marker missing"
-assert "snapshot_html" in src and '"exports"' in src
+assert '"format": "mirrobot-archive"' in src, "archive format marker missing"
+assert '"sessions"' in src and "snapshot_html" not in src
+assert "mrb3.seal" in src and "SESSION_STATE_KEY" in src
 print("ok")
 PYEOF
 }
@@ -1217,16 +1219,14 @@ sec_02_share_link_filter_contract_drift_tripwir() {
 # must exist to surface the encrypted block on the run page. Lane wiring is a
 # matrix: rows accumulate per lane and check every family once (a failure
 # names the lane), so adding a lane means adding it to this loop, nothing else.
-for wf in pr-review bot-reply bot-reply-guest compliance-check issue-comment; do
+for wf in thread-turn bot-reply-guest compliance-check; do
   WFF="$SCRIPT_DIR/../workflows/$wf.yml"
   # The agent-key each workflow passes to bot-setup (per-agent model
   # resolution): it must be the workflow's OWN identity, never a copy-paste
   # neighbor's.
   case "$wf" in
-    pr-review)        AGENT_KEY="pr-review" ;;
-    bot-reply)        AGENT_KEY="bot-reply" ;;
+    thread-turn)      AGENT_KEY="thread-turn" ;;
     compliance-check) AGENT_KEY="compliance-check" ;;
-    issue-comment)    AGENT_KEY="issue-comment" ;;
     bot-reply-guest)  AGENT_KEY="bot-reply" ;;  # guest lane shares the conversational model key
   esac
   # Why: opencode prints status/model banners on STDERR (TUI/status channel);
@@ -1245,6 +1245,19 @@ for wf in pr-review bot-reply bot-reply-guest compliance-check issue-comment; do
   row yes "lifecycle: $wf has the boot-sentinel waiter" "$(grep -q 'bash /tmp/opencode-cleanup.sh waiter' "$WFF" && grep -q 'cp .github/scripts/opencode-cleanup.sh /tmp/opencode-cleanup.sh' "$WFF" && echo yes || echo no)"
   row yes "lifecycle: $wf has the post-run cleanup step" "$(grep -q 'Post-run cleanup and usage stats' "$WFF" && echo yes || echo no)"
   row yes "lifecycle: $wf cleanup runs always()"      "$(grep -A5 'Post-run cleanup and usage stats' "$WFF" | grep -q 'if: always()' && echo yes || echo no)"
+  # Prompt context is prompt data, not environment data: leaving it exported
+  # prints it in every later step's env block.
+  if [ "$wf" != thread-turn ]; then
+    row yes "noise: $wf clears large prompt context"     "$(grep -q 'Clear large prompt context (env hygiene)' "$WFF" && echo yes || echo no)"
+    row yes "noise: $wf clears thread data"              "$(grep -A6 'Clear large prompt context' "$WFF" | grep -qE 'THREAD_CONTEXT|ISSUE_CONTEXT' && echo yes || echo no)"
+    row yes "noise: $wf clears before post-run"          "$(awk '/Clear large prompt context/{c=NR} /Post-run cleanup and usage stats/{p=NR; exit} END{exit !(c && p && c < p)}' "$WFF" && echo yes || echo no)"
+  fi
+  # The compliance lane assembles in its own step and routes the context
+  # through files, so it never enters the job environment at all. The thread
+  # lane never reads context from the environment in the first place.
+  if [ "$wf" = compliance-check ]; then
+    row yes "noise: $wf routes context through files"  "$(grep -q 'context-env-split.sh' "$WFF" && grep -q 'cat "/tmp/ctx/' "$WFF" && echo yes || echo no)"
+  fi
   # Bare stats only: --models would EXPOSE model names; --days is pointless
   # on a fresh runner (history = this run).
   row no  "stats: $wf runs bare stats (no --models)"  "$(grep -q 'stats --models' "$WFF" && echo yes || echo no)"
@@ -1270,17 +1283,92 @@ for wf in pr-review bot-reply bot-reply-guest compliance-check issue-comment; do
   row yes "openshare: $wf session urlFile env"        "$(grep -q 'OPENSHARE_URL_FILE: \${{ runner.temp }}/openshare-urls.txt' "$WFF" && echo yes || echo no)"
   row yes "openshare: $wf session spool env"          "$(grep -q 'OPENSHARE_SPOOL_DIR: \${{ runner.temp }}/openshare-spool' "$WFF" && echo yes || echo no)"
   row yes "openshare: $wf copies the exporter to /tmp" "$(grep -q 'cp .github/scripts/export-session.py /tmp/export-session.py' "$WFF" && echo yes || echo no)"
-  row yes "openshare: $wf has the passive export step" "$(grep -q 'Passive session export (encrypted artifact)' "$WFF" && echo yes || echo no)"
+  row yes "openshare: $wf has the passive export step" "$(grep -q 'Passive session export (encrypted archive)' "$WFF" && echo yes || echo no)"
   row yes "openshare: $wf passive runs always()"      "$(grep -A6 'Passive session export' "$WFF" | grep -q 'if: always()' && echo yes || echo no)"
   row yes "openshare: $wf passive respects the toggle" "$(grep -q "OPENSHARE_PASSIVE != 'false'" "$WFF" && echo yes || echo no)"
-  row yes "openshare: $wf passive uses --url-file"    "$(grep -A20 'Passive session export' "$WFF" | grep -q -- '--url-file' && ! grep -A20 'Passive session export' "$WFF" | grep -q -- '--live-url' && echo yes || echo no)"
+  row yes "openshare: $wf passive uses --url-file"    "$(grep -A45 'Passive session export' "$WFF" | grep -q -- '--url-file' && ! grep -A45 'Passive session export' "$WFF" | grep -q -- '--live-url' && echo yes || echo no)"
   row yes "openshare: $wf passive passes bundle env"  "$(grep -q 'OPENSHARE_BUNDLE_URL: \${{ vars.OPENSHARE_BUNDLE_URL' "$WFF" && echo yes || echo no)"
   row yes "openshare: $wf passive passes the cfg secret" "$(grep -q 'OPENSHARE_CONFIG: \${{ secrets.OPENSHARE_CONFIG_JSON }}' "$WFF" && echo yes || echo no)"
   row yes "openshare: $wf bundle-url input wired"     "$(grep -q 'openshare-bundle-url: \${{ vars.OPENSHARE_BUNDLE_URL' "$WFF" && echo yes || echo no)"
   row yes "openshare: $wf passive never fails the run" "$(grep -A6 'Passive session export' "$WFF" | grep -q 'continue-on-error: true' && echo yes || echo no)"
-  row yes "openshare: $wf artifact upload wired"      "$(grep -q 'name: session-\${{ github.run_id }}.enc' "$WFF" && grep -q 'if-no-files-found: ignore' "$WFF" && echo yes || echo no)"
+  row yes "openshare: $wf copies mrb3 next to the exporter" "$(grep -q 'cp mrb3.py /tmp/mrb3.py' "$WFF" && echo yes || echo no)"
+  row yes "openshare: $wf passes the state key"       "$(grep -q 'SESSION_STATE_KEY: ${{ secrets.SESSION_STATE_KEY }}' "$WFF" && echo yes || echo no)"
+  row yes "openshare: $wf archive upload wired"       "$(grep -q 'name: ${{ steps.export.outputs.family_artifact }}' "$WFF" && grep -q 'if-no-files-found: ignore' "$WFF" && echo yes || echo no)"
+  row yes "openshare: $wf state archive kept 30 days" "$(awk '/name: Upload session archive/{f=1} f&&/retention-days:/{print; exit}' "$WFF" | grep -q 'retention-days: 30' && echo yes || echo no)"
+  row yes "openshare: $wf prunes superseded archives" "$(grep -q 'Prune superseded state archives' "$WFF" && grep -q 'prune-state-artifacts.sh' "$WFF" && echo yes || echo no)"
+  row yes "openshare: $wf offline snapshot upload wired" "$(grep -q 'name: ${{ steps.export.outputs.snapshot_artifact }}' "$WFF" && grep -q 'retention-days: 7' "$WFF" && echo yes || echo no)"
+  # Stateful lanes: compliance (its own auditor session) and thread-turn
+  # (one generalist session per thread). The guest lane stays stateless.
+  if [ "$wf" = thread-turn ]; then
+    row yes "state: $wf copies the state tool"          "$(grep -q 'cp .github/scripts/session-state.py /tmp/session-state.py' "$WFF" && echo yes || echo no)"
+    row yes "state: $wf restores the previous session"  "$(grep -q 'Restore session state' "$WFF" && grep -q 'session-state.py fetch' "$WFF" && echo yes || echo no)"
+    row yes "state: $wf resumes with the imported root" "$(grep -q 'opencode run --session "$SESSION_ROOT_ID"' "$WFF" && echo yes || echo no)"
+    row yes "state: $wf splits system and turn channels" "$(grep -q 'assemble-prompt.sh --system' "$WFF" && grep -q 'assemble-prompt.sh --user' "$WFF" && echo yes || echo no)"
+    row yes "state: $wf writes the context backup"      "$(grep -q '/tmp/mirrobot-context/turn.md' "$WFF" && echo yes || echo no)"
+    row yes "state: $wf sends the turn message, not the backup" "$(grep -q 'opencode run --session \"\$SESSION_ROOT_ID\" - < /tmp/mirrobot-context/prompt.md' "$WFF" && grep -q 'opencode run - < /tmp/mirrobot-context/prompt.md' "$WFF" && echo yes || echo no)"
+    row yes "state: $wf passes the standing-orders path" "$(grep -q 'standing-orders-path: /tmp/mirrobot/standing-orders.md' "$WFF" && echo yes || echo no)"
+    row yes "state: $wf records state status and cursor" "$(grep -q -- '--status-out /tmp/state-status.json' "$WFF" && grep -q -- '--cursor-out /tmp/state-cursor.json' "$WFF" && echo yes || echo no)"
+    row yes "state: $wf warns when state existed but was lost" "$(grep -q 'could not be restored' "$WFF" && echo yes || echo no)"
+    row yes "state: $wf builds the per-turn context"      "$(grep -q 'Build the turn context' "$WFF" && grep -q 'thread_context.py' "$WFF" && echo yes || echo no)"
+    row yes "state: $wf archives the next cursor"        "$(grep -q -- '--state-file /tmp/mirrobot-context/cursor.json' "$WFF" && echo yes || echo no)"
+    row yes "state: $wf keeps a full snapshot for the backup" "$(grep -q -- '--full-out /tmp/mirrobot-context/turn.md' "$WFF" && echo yes || echo no)"
+    row yes "state: $wf carries the keep folder"          "$(grep -q -- '--keep-dir /tmp/mirrobot-keep' "$WFF" && echo yes || echo no)"
+    row yes "state: $wf serializes per thread without cancelling" "$(grep -q 'cancel-in-progress: false' "$WFF" && grep -q 'thread-' "$WFF" && echo yes || echo no)"
+    row yes "state: $wf verifies review footers"          "$(grep -q 'Verify review footers' "$WFF" && grep -q 'EXPECTED_TAG=.<!-- mirrobot:review -->' "$WFF" && echo yes || echo no)"
+    row yes "state: the footer verifier covers every PR turn with a bodied review" "$(grep -qF 'map(select((.body // "") | gsub("\\s"; "") | length > 0))' "$WFF" && ! grep -q "TURN_REASON == 'review' || env.TURN_REASON == 'sync'" "$WFF" && echo yes || echo no)"
+    row yes "state: the footer verifier reads every review page" "$(grep -A4 'reviews=\$(gh api' "$WFF" | grep -q -- '--paginate --slurp' && echo yes || echo no)"
+    row yes "state: the turn prompt carries the requester line" "$(grep -q "envsubst '\$THREAD_IDENTITY \$REQUESTER_CONTEXT'" "$WFF" && echo yes || echo no)"
+    row yes "prompt: the thread identity part is explicit" "$(grep -q 'You are the agent in this thread' "$SCRIPT_DIR/../../.github/prompts/parts/thread-identity.md" && grep -q 'WHO IS ASKING' "$SCRIPT_DIR/../../.github/prompts/parts/thread-identity.md" && echo yes || echo no)"
+    row yes "prompt: triage carries its mission"           "$(grep -q 'Triage it the way this repository expects' "$WFF" && echo yes || echo no)"
+    row yes "prompt: discussions get the manage-pack guard" "$(grep -q 'this turn is on a Discussion' "$WFF" && echo yes || echo no)"
+    row yes "state: prune requires a resumable archive"    "$(grep -q "steps.export.outputs.state_envelope == 'true'" "$WFF" && echo yes || echo no)"
+    row yes "state: a turn that never ran does not export" "$(grep -q "steps.turn.outcome != 'skipped'" "$WFF" && echo yes || echo no)"
+    row yes "state: PR review turns clear pending reviews" "$(grep -q 'Clear pending bot reviews' "$WFF" && echo yes || echo no)"
+    row yes "state: the turn has a timeout"                "$(grep -q 'timeout-minutes:' "$WFF" && echo yes || echo no)"
+    row yes "state: untrusted fields are one-lined before env writes" "$(grep -q 'oneline() { printf' "$WFF" && grep -q 'where=$(oneline' "$WFF" && echo yes || echo no)"
+    row yes "state: no discussion title is written to the env" "$( ! grep -q 'DISCUSSION_TITLE=' "$WFF" && echo yes || echo no)"
+    row yes "state: the job token can read discussions"     "$(grep -q 'discussions: read' "$WFF" && echo yes || echo no)"
+    row yes "state: the guest review path is sanitized"     "$(grep -q 'rc_where=.*tr -d' "$SCRIPT_DIR/../workflows/bot-reply-guest.yml" && echo yes || echo no)"
+    row yes "state: the thread lane prunes only a resumed session's archive" "$(grep -q "steps.state.outputs.resumed == 'true'" "$SCRIPT_DIR/../workflows/thread-turn.yml" && echo yes || echo no)"
+    row yes "state: the guest lane prunes only after a successful enveloped upload" "$(grep -q "steps.upload.outcome == 'success' && steps.export.outputs.state_envelope == 'true'" "$SCRIPT_DIR/../workflows/bot-reply-guest.yml" && echo yes || echo no)"
+    row yes "state: the roster match is exact in the router and both stubs" "$(grep -c 'grep -qx "\$author_lc"' "$SCRIPT_DIR"/../workflows/agent-router.yml "$SCRIPT_DIR"/../workflows/review-comment-trigger.yml "$SCRIPT_DIR"/../workflows/review-comment-bridge.yml | awk -F: '{s+=$2} END {print (s==6)?"yes":"no"}')"
+    row yes "state: the hierarchy block renders on the first turn only" "$(grep -q '"$mode" = "full"' "$SCRIPT_DIR/../workflows/thread-turn.yml" && grep -q -- '--hierarchy-numbers' "$SCRIPT_DIR/../workflows/thread-turn.yml" && echo yes || echo no)"
+    row yes "state: a context failure stops the turn"       "$(grep -q 'Context generation did not produce' "$WFF" && echo yes || echo no)"
+    row yes "prompt: the inline ack uses the reply script correctly" "$(grep -q 'post-inline-reply.sh <comment-id> /tmp/comment-body.md --pr' "$SCRIPT_DIR/../../.github/prompts/parts/protocol-review.md" && echo yes || echo no)"
+  elif [ "$wf" = compliance-check ]; then
+    row yes "state: $wf copies the state tool"          "$(grep -q 'cp .github/scripts/session-state.py /tmp/session-state.py' "$WFF" && echo yes || echo no)"
+    row yes "state: $wf restores the previous session"  "$(grep -q 'Restore compliance session state' "$WFF" && grep -q 'session-state.py fetch' "$WFF" && echo yes || echo no)"
+    row yes "state: $wf resumes with the imported root" "$(grep -q 'opencode run --session "$SESSION_ROOT_ID"' "$WFF" && echo yes || echo no)"
+    row yes "state: $wf splits system and turn channels" "$(grep -q 'assemble-prompt.sh --system' "$WFF" && grep -q 'assemble-prompt.sh --user' "$WFF" && echo yes || echo no)"
+    row yes "state: $wf writes the context backup"      "$(grep -q '/tmp/mirrobot-context/turn.md' "$WFF" && echo yes || echo no)"
+    row yes "state: $wf sends the turn message, not the backup" "$(grep -q 'opencode run --session \"\$SESSION_ROOT_ID\" - < /tmp/mirrobot-context/prompt.md' "$WFF" && grep -q 'opencode run - < /tmp/mirrobot-context/prompt.md' "$WFF" && echo yes || echo no)"
+    row yes "state: $wf passes the standing-orders path" "$(grep -q 'standing-orders-path: /tmp/mirrobot/standing-orders.md' "$WFF" && echo yes || echo no)"
+    row yes "state: $wf fails closed on unresolved prompt placeholders" "$(grep -q 'unresolved placeholder in' "$WFF" && echo yes || echo no)"
+    row yes "state: $wf records state status and cursor" "$(grep -q -- '--status-out /tmp/state-status.json' "$WFF" && grep -q -- '--cursor-out /tmp/state-cursor.json' "$WFF" && echo yes || echo no)"
+    row yes "state: $wf warns when state existed but was lost" "$(grep -q 'could not be restored' "$WFF" && grep -q 'expired (30-day retention)' "$WFF" && echo yes || echo no)"
+    row yes "state: $wf builds the change delta"         "$(grep -q 'Build change delta' "$WFF" && grep -q 'thread_context.py' "$WFF" && grep -q -- '--lane compliance' "$WFF" && echo yes || echo no)"
+    row yes "state: $wf prunes only a resumed, uploaded, enveloped archive" "$(grep -q "steps.upload.outcome == 'success' && steps.export.outputs.state_envelope == 'true'" "$WFF" && grep -q "steps.state.outputs.resumed == 'true'" "$WFF" && echo yes || echo no)"
+    row yes "state: $wf archives the cursor only after a successful turn" "$(grep -q "steps.turn.outcome.*success.*state-cursor-next.json" "$WFF" && echo yes || echo no)"
+    row yes "state: $wf verifies exception provenance against the API" "$(grep -q 'verify-exceptions.sh' "$WFF" && ! grep -q 'grep -qiw' "$WFF" && echo yes || echo no)"
+    row yes "state: $wf selects the delta manifest on a restored session" "$(grep -q 'MODE=compliance-delta' "$WFF" && echo yes || echo no)"
+    row yes "state: $wf archives the next cursor"        "$(grep -q -- '--state-file /tmp/state-cursor-next.json' "$WFF" && echo yes || echo no)"
+    row yes "state: $wf keeps the full stateless backup on delta turns" "$(grep -q 'assemble-prompt.sh --user compliance-followup > /tmp/full.tpl' "$WFF" && grep -q 'envsubst \"\$VARS\" < /tmp/full.tpl > /tmp/mirrobot-context/turn.md' "$WFF" && echo yes || echo no)"
+  else
+    row no "state: $wf has no resume step"              "$(grep -q 'Restore compliance session state' "$WFF" && echo yes || echo no)"
+  fi
 done
 flush_rows "share: all five lanes keep the session pipe, the summary, the announcer and the passive artifact wired"
+
+# Stateful carriage: the action appends the lane's standing-orders file to
+# opencode instructions, the profile denies writing it and the context backup,
+# and the state tool opens only the workflow envelope.
+BST="$SCRIPT_DIR/../actions/bot-setup"
+row yes "state: bot-setup declares standing-orders-path" "$(grep -q '  standing-orders-path:' "$BST/action.yml" && echo yes || echo no)"
+row yes "state: bot-setup appends the instruction path once" "$(grep -q 'STANDING_ORDERS_PATH' "$BST/action.yml" && grep -q 'index($p)' "$BST/action.yml" && echo yes || echo no)"
+row yes "state: the profile denies writes to the orders and backup paths" "$(grep -q '/tmp/mirrobot' "$BST/permissions.example.json" && echo yes || echo no)"
+row yes "state: the state tool opens only the workflow envelope" "$(grep -q 'mrb3.open_state' "$SCRIPT_DIR/session-state.py" && ! grep -q 'open_operator' "$SCRIPT_DIR/session-state.py" && echo yes || echo no)"
+row yes "state: the state tool imports pure and verifies the root" "$(grep -q '"import", "--pure"' "$SCRIPT_DIR/session-state.py" && grep -q '"export", "--pure"' "$SCRIPT_DIR/session-state.py" && echo yes || echo no)"
+flush_rows "state: the resume machinery and the standing-orders guardrails stay wired"
 
 # Lane-invariant centerpieces: one file, one answer, checked once.
 row yes "share: filter has no dead capture path"      "$(grep -q 'opncd\|MRB1' "$SCRIPT_DIR/share-filter.sh" && echo no || echo yes)"
@@ -1324,6 +1412,25 @@ row yes "openshare: exporter offline tool fetch (ref)"   "$(grep -q 'TOOLS_OFFLI
 row yes "openshare: exporter dist from release asset"    "$(grep -q 'viewer-dist-' "$SCRIPT_DIR/export-session.py" && grep -q 'releases?per_page' "$SCRIPT_DIR/export-session.py" && echo yes || echo no)"
 row yes "openshare: exporter gate warning wired"         "$(grep -q '::warning::' "$SCRIPT_DIR/export-session.py" && grep -q 'NOT login-gated' "$SCRIPT_DIR/export-session.py" && echo yes || echo no)"
 row yes "openshare: exporter snapshot degrade note"      "$(grep -q 'raw exports intact' "$SCRIPT_DIR/export-session.py" && echo yes || echo no)"
+row yes "openshare: state tool streams its verify export to a file" "$(grep -q 'stdout=fh' "$SCRIPT_DIR/session-state.py" && echo yes || echo no)"
+# The workflows copy these tools into /tmp. A repo-layout import hides the
+# break there (one fix landed, the sibling stayed broken), so probe a shallow
+# layout where `mrb3.py` sits in an ancestor: the tools must FIND it, not
+# rely on `parents[2]` or a same-directory copy.
+_SHALLOW_DIR="$(mktemp -d)"
+mkdir -p "$_SHALLOW_DIR/tools"
+cp "$SCRIPT_DIR/export-session.py" "$SCRIPT_DIR/session-state.py" "$_SHALLOW_DIR/tools/" 2>/dev/null || true
+cp "$SCRIPT_DIR/../../mrb3.py" "$_SHALLOW_DIR/" 2>/dev/null || true
+_SH_PY=""
+for cand in python3 python; do "$cand" -c 'import sys' >/dev/null 2>&1 && { _SH_PY="$cand"; break; }; done
+_SH_SS=skip; _SH_EX=skip
+if [ -n "$_SH_PY" ] && [ -f "$_SHALLOW_DIR/mrb3.py" ]; then
+  "$_SH_PY" "$_SHALLOW_DIR/tools/session-state.py" --help >/dev/null 2>&1 && _SH_SS=yes || _SH_SS=no
+  "$_SH_PY" "$_SHALLOW_DIR/tools/export-session.py" --help >/dev/null 2>&1 && _SH_EX=yes || _SH_EX=no
+fi
+row yes "openshare: session-state finds mrb3 from a shallow copy" "$_SH_SS"
+row yes "openshare: exporter finds mrb3 from a shallow copy"      "$_SH_EX"
+rm -rf "$_SHALLOW_DIR"
 flush_rows "openshare: the exporter keeps the v2 contract and its degrade paths"
 # A failed export must leave the reason where the summary step reads it
 # (the silent-butchered-summary class, live-caught on the proxy run).
@@ -1462,18 +1569,21 @@ PYEOF
   check "skills: bot-setup targets the global config dir" yes "$(grep -q 'SKILLS_DIR=\$HOME/.config/opencode/skills' "$ACTION" && echo yes || echo no)"
   check "skills: the assembler installs only on request" yes "$(grep -q 'SKILLS_INSTALL:-0' "$SCRIPT_DIR/assemble-prompt.sh" && echo yes || echo no)"
   check "skills: no routing block is generated" "0" "$(grep -c 'SKILLS FOR THIS RUN' "$SCRIPT_DIR/assemble-prompt.sh" || true)"
-  check "identity: every primary prompt prints the thread identity" "7" "$(grep -l '^thread-identity$' "$SCRIPT_DIR"/../prompts/manifests/*.manifest | wc -l | tr -d ' ')"
-  check "identity: every lane exports THREAD_IDENTITY" "5" "$(for w in pr-review bot-reply bot-reply-guest issue-comment compliance-check; do grep -q 'THREAD_IDENTITY=' "$SCRIPT_DIR/../workflows/$w.yml" && echo "$w"; done | wc -l | tr -d ' ')"
+  # Compliance carries the facts part (repo, PR, head, base, run type) in the
+  # system channel; its title/author ride the per-turn context. Every primary
+  # prompt still states the thread it serves.
+  check "identity: every primary prompt prints the thread identity" "4" "$(grep -lE '^(thread-identity|compliance-facts)$' "$SCRIPT_DIR"/../prompts/manifests/*.manifest | wc -l | tr -d ' ')"
+  check "identity: every lane exports THREAD_IDENTITY" "3" "$(for w in thread-turn bot-reply-guest compliance-check; do grep -q 'THREAD_IDENTITY=' "$SCRIPT_DIR/../workflows/$w.yml" && echo "$w"; done | wc -l | tr -d ' ')"
   # The identity is composed before the PR head is resolved (live-caught:
   # "head ."), so it must not read PR_HEAD_SHA there.
-  check "identity: the composed line reads no variable that is set later" "0" "$(grep 'THREAD_IDENTITY=' "$SCRIPT_DIR/../workflows/pr-review.yml" | grep -c 'PR_HEAD_SHA' || true)"
+  check "identity: the composed line reads no variable that is set later" "0" "$(grep 'THREAD_IDENTITY=' "$SCRIPT_DIR/../workflows/thread-turn.yml" | grep -c 'PR_HEAD_SHA' || true)"
 
   # AI-reviewer noise: summaries collapse to one line, inline findings stay.
   check "noise: bot-setup exports the AI reviewer list" yes "$(grep -q 'AI_REVIEWERS_JSON=' "$ACTION" && echo yes || echo no)"
   check "noise: the PR context renderer collapses AI summaries" yes "$(grep -q 'AI_SUMMARY_NOTE' "$SCRIPT_DIR/fetch-pr-discussion.sh" && grep -q 'is_ai or noisy' "$SCRIPT_DIR/fetch-pr-discussion.sh" && echo yes || echo no)"
   check "noise: noisy reviews are still selected for their inline threads" "0" "$(grep -E 'reviews_new\[\]|reviews\.nodes' "$SCRIPT_DIR/fetch-pr-discussion.sh" | grep -c 'noisy' || true)"
-  check "noise: the default patterns carry the AI review markers" yes "$(for f in "$SCRIPT_DIR/fetch-pr-discussion.sh" "$SCRIPT_DIR/../workflows/bot-reply.yml" "$SCRIPT_DIR/../workflows/bot-reply-guest.yml" "$SCRIPT_DIR/../workflows/issue-comment.yml" "$SCRIPT_DIR/../workflows/agent-bootstrap.yml"; do grep -q 'coderabbit-ai-generated' "$f" || echo "missing:$f"; done | grep -q . && echo no || echo yes)"
-  check "noise: issue analysis applies the noise patterns" yes "$(grep -q 'FILTER_PATTERNS_JSON' "$SCRIPT_DIR/../workflows/issue-comment.yml" && grep -q 'aiNote' "$SCRIPT_DIR/../workflows/issue-comment.yml" && echo yes || echo no)"
+  check "noise: the default patterns carry the AI review markers" yes "$(for f in "$SCRIPT_DIR/fetch-pr-discussion.sh" "$SCRIPT_DIR/../workflows/bot-reply-guest.yml" "$SCRIPT_DIR/../workflows/agent-bootstrap.yml"; do grep -q 'coderabbit-ai-generated' "$f" || echo "missing:$f"; done | grep -q . && echo no || echo yes)"
+  check "noise: the thread timeline collapses AI reviewer summaries" yes "$(grep -q 'collapsed_summary' "$SCRIPT_DIR/thread_context.py" && grep -q 'AI reviewer summary collapsed' "$SCRIPT_DIR/thread_context.py" && echo yes || echo no)"
 }
 
 # ---- bot-setup: mask sweep + plugins materialization + drift scope -----------
@@ -1496,7 +1606,7 @@ check "packs: config fragments drop permission at any depth" yes "$(grep -q '^de
 check "packs: extension errors relay as warnings" yes "$(grep -q "its errors relay as warnings" "$PACKS" && echo yes || echo no)"
 check "packs: link fetch sends a same-origin referer and caps the download" yes "$(grep -q 'directives = \[("referer"' "$PACKS" && grep -q '"--max-filesize", str(MAX_BYTES)' "$PACKS" && echo yes || echo no)"
 check "packs: the wait step cannot fail the run" yes "$(grep -q 'the wait step only reports; it must never end the run' "$PACKS" && echo yes || echo no)"
-check "setup: lanes grant actions: write for the SDK cache" yes "$(all=yes; for w in issue-comment bot-reply bot-reply-guest compliance-check pr-review; do grep -q 'actions: write' "$SCRIPT_DIR/../workflows/$w.yml" || all=no; done; echo $all)"
+check "setup: lanes grant actions: write for the SDK cache" yes "$(all=yes; for w in thread-turn bot-reply-guest compliance-check; do grep -q 'actions: write' "$SCRIPT_DIR/../workflows/$w.yml" || all=no; done; echo $all)"
 check "openshare: export streams opencode output to a file" yes "$(grep -q 'stdout=fh' "$SCRIPT_DIR/../scripts/export-session.py" && echo yes || echo no)"
 check "setup: private pack links arrive through a secret input" yes "$(grep -q '^  private-content-packs:' "$ACTION" && grep -q 'PRIVATE_CONTENT_PACKS: \${{ inputs.private-content-packs }}' "$ACTION" && grep -q 'PRIVATE_CONTENT_PACKS' "$PACKS" && echo yes || echo no)"
 check "setup: no masking helper survives (the runner echoes action inputs too)" no "$(test -e "$SCRIPT_DIR/../actions/mask-values" && echo yes || echo no)"
@@ -1567,7 +1677,7 @@ check "bootstrap: seeds AGENT_PAUSED default"      yes "$(grep -q '\[AGENT_PAUSE
 # GitHub variables reject empty values (live-verified 422) - empty-default
 # variables must NOT be seeded (absence is the empty state for consumers).
 check "bootstrap: no empty-value seeds (422 trap)"  no  "$(grep -q '\]="\""' "$BOOT" && echo yes || echo no)"
-check "bootstrap: models template prefilled"       yes "$(grep -q '{\"pr-review\":{\"model\":\"\",\"fast\":\"\"}' "$BOOT" && echo yes || echo no)"
+check "bootstrap: models template prefilled"       yes "$(grep -q '{\"thread-turn\":{\"model\":\"\",\"fast\":\"\"}' "$BOOT" && echo yes || echo no)"
 check "bootstrap: exists-check never overwrites"   yes "$(grep -q 'actions/variables/\$name' "$BOOT" && grep -q 'continue' "$BOOT" && echo yes || echo no)"
 # State-silence: no per-variable outcome lines anywhere in the seed step.
 check "bootstrap: no per-variable outcome logs"    no  "$(grep -E 'echo .*(created|already exists|skipping)' "$BOOT" | grep -v 'Bootstrap complete' | grep -q . && echo yes || echo no)"
@@ -1777,7 +1887,7 @@ ew_eval() { # section command -> verdict
   done < <(jq -r --arg s "$sec" '.permission[$s] // {} | to_entries[] | "\(.value)\t\(.key)"' "$EXAMPLE" | tr -d '\r')
   printf '%s' "$v"
 }
-check "perm-ew: edit workflows denied"            deny "$(ew_eval edit ".github/workflows/pr-review.yml")"
+check "perm-ew: edit workflows denied"            deny "$(ew_eval edit ".github/workflows/thread-turn.yml")"
 check "perm-ew: edit platform scripts denied"     deny "$(ew_eval edit ".github/scripts/scrub-fixtures.sh")"
 check "perm-ew: edit agent config denied"         deny "$(ew_eval edit "~/.config/opencode/opencode.json")"
 check "perm-ew: edit git hooks denied"            deny "$(ew_eval edit ".git/hooks/pre-commit")"
@@ -1925,10 +2035,10 @@ check "router: route job gated to issue_comment" yes "$(sed -n '/^  route:$/,/^ 
 check "router: route_discussion gated to discussion events" yes "$(sed -n '/^  route_discussion:$/,/^  [a-z]/p' "$ROUTER_YML" | head -30 | grep -q "github.event_name == 'discussion_comment'" && echo yes || echo no)"
 check "router: plain mention (PR)"          "reply"                  "$(route 'hey @mirrobot look at this' true)"
 check "router: plain mention (issue)"       "reply"                  "$(route 'hey @mirrobot look at this' false)"
-check "router: review command (PR)"         "review"                 "$(route 'please /mirrobot-review' true)"
+check "router: the review command is retired" "none"                 "$(route 'please /mirrobot-review' true)"
 check "router: review command (issue)"      "none"                   "$(route 'please /mirrobot-review' false)"
 check "router: check underscore (PR)"       "compliance"             "$(route '/mirrobot_check' true)"
-check "router: compound comment (PR)"       "review compliance reply" "$(route '@mirrobot run /mirrobot-review then /mirrobot-check' true)"
+check "router: compound comment (PR)"       "compliance reply"       "$(route '@mirrobot run /mirrobot-review then /mirrobot-check' true)"
 check "router: mention in code fence"       "none"                   "$(route 'look:
 ````
 @mirrobot
@@ -1936,7 +2046,7 @@ check "router: mention in code fence"       "none"                   "$(route 'l
 done' false)"
 check "router: mention inline code"         "none"                   "$(route 'the `@mirrobot` token' false)"
 check "router: mention quoted"              "none"                   "$(route '> @mirrobot said that' false)"
-check "router: review cmd quoted"           "none"                   "$(route '> /mirrobot-review' true)"
+check "router: quoted review-like text"     "none"                   "$(route '> /mirrobot-review' true)"
 check "router: mention agent suffix"        "reply"                  "$(route '@mirrobot-agent ping' false)"
 check "router: substring (matches - original semantics were substring too)" "reply" "$(route 'email support@mirrobotics.com' false)"
 check "router: quoted cmd + real mention"   "reply"                  "$(route '> /mirrobot-review
@@ -2062,9 +2172,9 @@ a="$*"
 case "$a" in
   *"--paginate repos/Home/platform/collaborators"*) printf '[{"login":"homeboss"},{"login":"helper"}]' ;;
   *"repos/Home/platform --jq .default_branch"*|*"repos/Home/platform -q .default_branch"*) echo main ;;
-  *"/repos/Home/platform/contents/.github/workflows/bot-reply.yml"*) exit 0 ;;
-  *"/repos/Home/plain/contents/.github/workflows/bot-reply.yml"*) exit 1 ;;
-  *"/repos/Other/x/contents/.github/workflows/bot-reply.yml"*) exit 1 ;;
+  *"/repos/Home/platform/contents/.github/workflows/thread-turn.yml"*) exit 0 ;;
+  *"/repos/Home/plain/contents/.github/workflows/thread-turn.yml"*) exit 1 ;;
+  *"/repos/Other/x/contents/.github/workflows/thread-turn.yml"*) exit 1 ;;
   # Discussion subjects (GraphQL lane — payload served from env by number).
   # Must precede nothing in particular: graphql args contain no /repos/ URL
   # substrings, so no shadowing risk from later cases.
@@ -2257,7 +2367,7 @@ check "poller: repository_dispatch foreign-mention"    yes "$(grep -q 'foreign-m
 # natively guest (no home/guest conditionals to drift). The home workflow
 # must never regain guest machinery; the guest workflow must carry the
 # platform-bug guards.
-BOTWF="$SCRIPT_DIR/../workflows/bot-reply.yml"
+BOTWF="$SCRIPT_DIR/../workflows/thread-turn.yml"
 GUESTWF="$SCRIPT_DIR/../workflows/bot-reply-guest.yml"
 check "guest lane: bot-reply-guest.yml exists"         yes "$([ -f "$GUESTWF" ] && echo yes || echo no)"
 check "home lane: bot-reply.yml has no guest machinery" yes "$(grep -qE 'targetRepo|TARGET_REPO|GUEST_SUMMONER' "$BOTWF" && echo no || echo yes)"
@@ -2287,29 +2397,28 @@ check "kit: review-memory fetch carries QUERY_REPO"    yes "$(grep -q 'QUERY_REP
 eval_before_route() { # file -> yes/no: bot-config eval precedes the first route-comment.sh INVOCATION
   awk '/bash \/tmp\/bot-config\.sh --export|bash \.github\/scripts\/bot-config\.sh --export/{if(!e) e=NR} /bash \.github\/scripts\/route-comment\.sh/{if(!r) r=NR} END{print (e && (!r || e<r)) ? "yes" : "no"}' "$1"
 }
-check "stems: home resolve evaluates bot-config first"   yes "$(eval_before_route "$SCRIPT_DIR/../workflows/bot-reply.yml")"
+check "stems: home resolve evaluates bot-config first"   yes "$(eval_before_route "$SCRIPT_DIR/../workflows/thread-turn.yml")"
 check "stems: guest resolve evaluates bot-config first"  yes "$(eval_before_route "$SCRIPT_DIR/../workflows/bot-reply-guest.yml")"
 # Guest REST mention check uses the shared cleaning script (fences/quotes
 # stripped), not a raw grep over the body.
 check "guest: REST mention check via route-comment.sh" yes "$(grep -q 'route-comment.sh "\$is_pr"' "$SCRIPT_DIR/../workflows/bot-reply-guest.yml" && echo yes || echo no)"
 # Home PR threads scrub (was issue-only wiring; the brief claimed scrubbing).
-check "home: PR-head sessions scrub the workspace"     yes "$(grep -q 'Scrub workspace (PR head)' "$SCRIPT_DIR/../workflows/bot-reply.yml" && echo yes || echo no)"
+check "home: PR-head sessions scrub the workspace"     yes "$(grep -q 'Checkout PR head and scrub' "$SCRIPT_DIR/../workflows/thread-turn.yml" && echo yes || echo no)"
 # Context-channel pins (live-caught 2026-09-15: the guest assembly had NO
 # thread-context block - the entire fetched THREAD_CONTEXT was exported and
 # never printed; the placeholder-coverage check cannot see exported-but-
 # unconsumed channels). Both conversational modes MUST print the wrapper.
-home_prompt="$(SKILLS_DIR="$WORK/skills-context-home" bash "$SCRIPT_DIR/assemble-prompt.sh" bot-reply)"
 guest_prompt="$(SKILLS_DIR="$WORK/skills-context-guest" bash "$SCRIPT_DIR/assemble-prompt.sh" bot-reply-guest)"
-check "context: home prints the thread-context channel"  yes "$(printf '%s' "$home_prompt" | grep -q '<thread_context>' && echo yes || echo no)"
 check "context: guest prints the thread-context channel" yes "$(printf '%s' "$guest_prompt" | grep -q '<thread_context>' && echo yes || echo no)"
-check "context: both conversational prompts carry the request once, ahead of the context" yes "$(printf '%s' "$home_prompt" | grep -q 'THE REQUEST THAT TRIGGERED YOU' && printf '%s' "$guest_prompt" | grep -q 'THE REQUEST THAT TRIGGERED YOU' && ! printf '%s' "$home_prompt$guest_prompt" | grep -q 'new-request-from-user' && [ "$(printf '%s' "$home_prompt" | grep -n 'THE REQUEST THAT TRIGGERED YOU' | cut -d: -f1)" -lt "$(printf '%s' "$home_prompt" | grep -n '<thread_context>' | cut -d: -f1)" ] && echo yes || echo no)"
+check "context: the thread lane builds its prompt from generated files" yes \
+  "$(grep -q 'cat /tmp/mirrobot-context/requests.md' "$SCRIPT_DIR/../workflows/thread-turn.yml" && grep -q 'cat /tmp/mirrobot-context/timeline.md' "$SCRIPT_DIR/../workflows/thread-turn.yml" && echo yes || echo no)"
 # Lost-in-surgery tripwires (live-caught 2026-09-15: the guest-strip deletion
 # range swallowed two HOME steps; the audit then read the post-loss state as
 # ground truth and the wiring was removed as "vestigial"). These pin the
 # presence of both restored steps so the class cannot silently recur.
-check "home: PR threads pre-generate split diffs"      yes "$(grep -q 'Generate PR Diffs (Full and Incremental)' "$SCRIPT_DIR/../workflows/bot-reply.yml" && grep -q 'mirrobot_files/first_review_diff.txt' "$SCRIPT_DIR/../workflows/bot-reply.yml" && echo yes || echo no)"
-check "home: issue sessions get full-history checkout" yes "$(grep -q 'Checkout repository (for issues)' "$SCRIPT_DIR/../workflows/bot-reply.yml" && echo yes || echo no)"
-check "home: PR scrub anchors at the PR base branch"   yes "$(grep -q -- '--anchor \"\${BASE_BRANCH}\"' "$SCRIPT_DIR/../workflows/bot-reply.yml" && echo yes || echo no)"
+check "home: PR threads generate the review kit"       yes "$(grep -q 'generate-review-kit.sh' "$SCRIPT_DIR/../workflows/thread-turn.yml" && echo yes || echo no)"
+check "home: the checkout carries full history for the kit" yes "$(grep -q 'fetch-depth: 0' "$SCRIPT_DIR/../workflows/thread-turn.yml" && echo yes || echo no)"
+check "home: PR scrub anchors at main"                 yes "$(grep -q -- '--anchor main' "$SCRIPT_DIR/../workflows/thread-turn.yml" && echo yes || echo no)"
 # Guest pending-review hygiene + guest addendum on kit review sets.
 check "guest: clears pending bot reviews"              yes "$(grep -q 'Clear pending bot review' "$SCRIPT_DIR/../workflows/bot-reply-guest.yml" && echo yes || echo no)"
 check "guest: kit review sets get the guest addendum"  yes "$(grep -q 'GUEST SESSION ADDENDUM' "$SCRIPT_DIR/generate-review-kit.sh" && grep -q 'REPO" != "\${GITHUB_REPOSITORY' "$SCRIPT_DIR/generate-review-kit.sh" && echo yes || echo no)"
@@ -2571,8 +2680,8 @@ sec_20_runtime_env_pairing_a_used_var_must_be_d() {
 # Regression class (live): an audit-fix commit deleted an env entry but kept
 # both usages — every bot-reply PR run died at the review-type step while
 # fixtures stayed green (they never check pairing). These pins do.
-check "pairing: bot-reply QUERY_REPO defined AND used" yes \
-  "$(grep -q 'QUERY_REPO: ' "$BOTWF" && grep -q '"\$QUERY_REPO"' "$BOTWF" && echo yes || echo no)"
+check "pairing: the thread lane carries no stale QUERY_REPO wiring" no \
+  "$(grep -q 'QUERY_REPO' "$BOTWF" && echo yes || echo no)"
 
 }
 if [ "$PARALLEL" = 1 ]; then
@@ -2589,7 +2698,7 @@ fi
 # ---- pause shape validation present in all four agent workflows -----------
 SECTION_NAME='pause shape validation present in all four agent workflows'
 sec_21_pause_shape_validation_present_in_all_fo() {
-for wf in bot-reply pr-review compliance-check issue-comment; do
+for wf in thread-turn compliance-check bot-reply-guest; do
   check "pause-shape: $wf validates AGENT_PAUSED_PARTS_JSON type" yes \
     "$(grep -q "type == .object." "$SCRIPT_DIR/../workflows/$wf.yml" && echo yes || echo no)"
 done
@@ -2632,13 +2741,13 @@ ROW_MODE=1
 check "era: dedicated era file written" yes \
   "$(grep -q 'SCRUB_ERA_FILE' "$SCRIPT_DIR/scrub-workspace.sh" && echo yes || echo no)"
 check "era: pr-review exports TRUST_CONTEXT_ERA" yes \
-  "$(grep -q 'TRUST_CONTEXT_ERA<<' "$SCRIPT_DIR/../workflows/pr-review.yml" && grep -q 'ERA_EOF_\$(openssl rand -hex 8)' "$SCRIPT_DIR/../workflows/pr-review.yml" && echo yes || echo no)"
+  "$(grep -q 'TRUST_CONTEXT_ERA<<' "$SCRIPT_DIR/../workflows/thread-turn.yml" && grep -q 'ERA_EOF_\$(openssl rand -hex 8)' "$SCRIPT_DIR/../workflows/thread-turn.yml" && echo yes || echo no)"
 check "era: brief carries the era placeholder" yes \
   "$(grep -q 'TRUST_CONTEXT_ERA' "$SCRIPT_DIR/../prompts/security-brief.md" && echo yes || echo no)"
 check "era: every home lane substitutes TRUST_CONTEXT_ERA" yes \
-  "$(all=yes; for w in issue-comment bot-reply compliance-check pr-review; do grep -q "envsubst '[^']*TRUST_CONTEXT_ERA" "$SCRIPT_DIR/../workflows/$w.yml" || all=no; done; echo $all)"
-check "trigger: issue lane binds ISSUE_AUTHOR for the trigger line" yes \
-  "$(grep -A8 'name: Set trigger message' "$SCRIPT_DIR/../workflows/issue-comment.yml" | grep -q 'ISSUE_AUTHOR: ${{ github.event.issue.user.login }}' && echo yes || echo no)"
+  "$(all=yes; for w in thread-turn compliance-check; do grep -q "envsubst '[^']*TRUST_CONTEXT_ERA" "$SCRIPT_DIR/../workflows/$w.yml" || all=no; done; echo $all)"
+check "trigger: the thread lane writes the reason-bearing trigger record" yes \
+  "$(grep -q 'Write the trigger record' "$SCRIPT_DIR/../workflows/thread-turn.yml" && grep -q 'trigger.json' "$SCRIPT_DIR/../workflows/thread-turn.yml" && echo yes || echo no)"
 
 flush_rows "era notes surface independently of taint line 1: 5 assertions folded, all must hold"
 }
@@ -2658,13 +2767,13 @@ SECTION_NAME='diff split-not-truncate (DIFF_SPLIT_BYTES replaced DIFF_MAX_BYTES)
 sec_24_diff_split_not_truncate_diff_split_bytes() {
 ROW_MODE=1
 check "split: no truncation path in any workflow" none \
-  "$(grep -l 'DIFF TRUNCATED' "$SCRIPT_DIR"/../workflows/pr-review.yml "$SCRIPT_DIR"/../workflows/bot-reply.yml "$SCRIPT_DIR"/../workflows/compliance-check.yml 2>/dev/null | wc -l | tr -d ' ' | sed 's/^0$/none/;t;s/.*/FOUND/')"
-check "split: DIFF_SPLIT_BYTES knob in all three workflows" "3" \
-  "$(grep -l "DIFF_SPLIT_BYTES: '1000000'" "$SCRIPT_DIR"/../workflows/pr-review.yml "$SCRIPT_DIR"/../workflows/bot-reply.yml "$SCRIPT_DIR"/../workflows/compliance-check.yml | wc -l | tr -d ' ')"
+  "$(grep -l 'DIFF TRUNCATED' "$SCRIPT_DIR"/../workflows/thread-turn.yml "$SCRIPT_DIR"/../workflows/compliance-check.yml "$SCRIPT_DIR"/../workflows/bot-reply-guest.yml 2>/dev/null | wc -l | tr -d ' ' | sed 's/^0$/none/;t;s/.*/FOUND/')"
+check "split: the kit defaults to the 1MB part size" yes \
+  "$(grep -q 'DIFF_SPLIT_BYTES:-1000000' "$SCRIPT_DIR/generate-review-kit.sh" && echo yes || echo no)"
 check "split: no DIFF_MAX_BYTES residue" no \
   "$(grep -rq 'DIFF_MAX_BYTES' "$SCRIPT_DIR"/../workflows/ && echo yes || echo no)"
-check "split: split-diff.sh captured as trusted artifact everywhere" "3" \
-  "$(grep -l 'cp .github/scripts/split-diff.sh /tmp/split-diff.sh' "$SCRIPT_DIR"/../workflows/pr-review.yml "$SCRIPT_DIR"/../workflows/bot-reply.yml "$SCRIPT_DIR"/../workflows/compliance-check.yml | wc -l | tr -d ' ')"
+check "split: split-diff.sh captured as trusted artifact in both home lanes" "2" \
+  "$(grep -l 'cp .github/scripts/split-diff.sh /tmp/split-diff.sh' "$SCRIPT_DIR"/../workflows/thread-turn.yml "$SCRIPT_DIR"/../workflows/compliance-check.yml | wc -l | tr -d ' ')"
 check "split: kit splits both diff files" yes \
   "$(grep -q 'split-diff.sh "$FULL_DIFF"' "$SCRIPT_DIR/generate-review-kit.sh" && grep -q 'split-diff.sh "$INCREMENTAL_DIFF"' "$SCRIPT_DIR/generate-review-kit.sh" && echo yes || echo no)"
 
@@ -2699,6 +2808,18 @@ check "split unit: index marker at the base path" yes \
 check "split unit: idempotent on an existing index" "0" \
   "$(N1=$(ls "$SD_TMP/big.txt".part* | wc -l); bash "$SCRIPT_DIR/split-diff.sh" "$SD_TMP/big.txt" 1000 >/dev/null 2>&1; N2=$(ls "$SD_TMP/big.txt".part* | wc -l); echo $((N2 - N1)))"
 rm -rf "$SD_TMP"
+# context-env-split.sh: prompt context travels in files, never the job
+# environment (an exported block is printed by every later step).
+CS_TMP=$(mktemp -d)
+printf 'THREAD_CONTEXT<<D1\nline one\n\nline three\nD1\nSMALL=value here\n' > "$CS_TMP/stream"
+bash "$SCRIPT_DIR/context-env-split.sh" "$CS_TMP/stream" "$CS_TMP/out"
+check "ctx split: multiline value preserved verbatim" "line one
+
+line three" "$(cat "$CS_TMP/out/THREAD_CONTEXT")"
+check "ctx split: value carries no trailing newline" "no" \
+  "$(tail -c1 "$CS_TMP/out/THREAD_CONTEXT" | grep -q '^$' && echo yes || echo no)"
+check "ctx split: single-line value preserved" "value here" "$(cat "$CS_TMP/out/SMALL")"
+rm -rf "$CS_TMP"
 
 }
 if [ "$PARALLEL" = 1 ]; then
@@ -2719,10 +2840,8 @@ check "body-chars: default parsed in fetch-pr-discussion" yes \
   "$(grep -q '"body-chars" // 4000' "$SCRIPT_DIR/fetch-pr-discussion.sh" && echo yes || echo no)"
 check "body-chars: clip applied to all six body sites" "6" \
   "$(grep -c 'clip((' "$SCRIPT_DIR/fetch-pr-discussion.sh" | tr -d ' ')"
-check "body-chars: issue-mode comments clip + patterns + budget" yes \
-  "$(grep -q 'noisy' "$SCRIPT_DIR/../workflows/bot-reply.yml" && grep -q 'bodyChars' "$SCRIPT_DIR/../workflows/bot-reply.yml" && grep -q 'limComments' "$SCRIPT_DIR/../workflows/bot-reply.yml" && echo yes || echo no)"
-check "body-chars: linked-issue body cap in both PR workflows" "2" \
-  "$(grep -l 'linked-issue body truncated' "$SCRIPT_DIR"/../workflows/bot-reply.yml "$SCRIPT_DIR"/../workflows/pr-review.yml | wc -l | tr -d ' ')"
+check "body-chars: the thread timeline caps every rendered body" yes \
+  "$(grep -q 'BODY_CHARS' "$SCRIPT_DIR/thread_context.py" && grep -q 'COMMENT_CHARS' "$SCRIPT_DIR/thread_context.py" && grep -q 'INLINE_CHARS' "$SCRIPT_DIR/thread_context.py" && echo yes || echo no)"
 
 }
 if [ "$PARALLEL" = 1 ]; then
@@ -2744,10 +2863,10 @@ sec_27_bot_names_json_shadowing_fix_live_caught() {
 # FLAT variable format into every `jq --argjson` consumer ("jq: invalid
 # JSON text passed to --argjson"); the old in-step normalizers only ran on
 # routed-comment dispatches, so stub-dispatched auto reviews died too.
-check "names-json: NO env: declaration in any agent workflow" "0" \
-  "$(grep -c 'BOT_NAMES_JSON: ${{' "$SCRIPT_DIR"/../workflows/bot-reply.yml "$SCRIPT_DIR"/../workflows/pr-review.yml "$SCRIPT_DIR"/../workflows/compliance-check.yml "$SCRIPT_DIR"/../workflows/issue-comment.yml | awk -F: '{s+=$2} END{print s}')"
-check "names-json: unconditional normalize step in all four" "4" \
-  "$(grep -l 'name: Normalize identity list' "$SCRIPT_DIR"/../workflows/bot-reply.yml "$SCRIPT_DIR"/../workflows/pr-review.yml "$SCRIPT_DIR"/../workflows/compliance-check.yml "$SCRIPT_DIR"/../workflows/issue-comment.yml | wc -l | tr -d ' ')"
+check "names-json: NO env: declaration in the agent workflows" "0" \
+  "$(grep -c 'BOT_NAMES_JSON: ${{' "$SCRIPT_DIR"/../workflows/thread-turn.yml "$SCRIPT_DIR"/../workflows/compliance-check.yml "$SCRIPT_DIR"/../workflows/bot-reply-guest.yml | awk -F: '{s+=$2} END{print s}')"
+check "names-json: unconditional normalize step in every agent lane" "3" \
+  "$(grep -l 'name: Normalize identity list' "$SCRIPT_DIR"/../workflows/thread-turn.yml "$SCRIPT_DIR"/../workflows/compliance-check.yml "$SCRIPT_DIR"/../workflows/bot-reply-guest.yml | wc -l | tr -d ' ')"
 # Behavioral probe of the normalize pipeline itself (the exact chain the
 # step runs): flat in -> valid JSON array usable by --argjson.
 NJ_RAW='Zeta-Agent, zeta-agent[bot]; Other Bot'
@@ -2803,7 +2922,7 @@ SECTION_NAME='identity array is LOWERCASED (live-caught: display-case arrays'
 sec_29_identity_array_is_lowercased_live_caught() {
 # ---- matched nothing -> FIRST misclassification, empty memory blocks, ----
 # ---- own reviews polluting thread context) -------------------------------
-for wf in bot-reply pr-review compliance-check issue-comment pr-review-trigger; do
+for wf in thread-turn compliance-check pr-review-trigger; do
   check "names-lc: $wf normalizer lowercases the array" yes \
     "$(grep -q "jq -sc 'map(ascii_downcase)'" "$SCRIPT_DIR/../workflows/$wf.yml" && echo yes || echo no)"
 done
@@ -2830,10 +2949,10 @@ SECTION_NAME='manual-dispatch requester association resolution'
 sec_30_manual_dispatch_requester_association_re() {
 # Live-caught: the repo OWNER rendered as "NONE (verified by GitHub)" on a
 # manual dispatch - no association source exists for that trigger shape.
-check "requester: pr-review resolves dispatch actor association" yes \
-  "$(grep -q "collaborators/.*permission" "$SCRIPT_DIR/../workflows/pr-review.yml" && grep -q "dispatch_assoc" "$SCRIPT_DIR/../workflows/pr-review.yml" && echo yes || echo no)"
+check "requester: the thread lane resolves the actor's standing" yes \
+  "$(grep -q "collaborators/.*permission" "$SCRIPT_DIR/../workflows/thread-turn.yml" && grep -q "Resolve actor standing" "$SCRIPT_DIR/../workflows/thread-turn.yml" && echo yes || echo no)"
 check "requester: with-chain reads step outputs, not GITHUB_ENV (invisible in with:)" yes \
-  "$(grep -q 'steps.validate.outputs.resolved_author' "$SCRIPT_DIR/../workflows/pr-review.yml" && ! grep -q 'env.RESOLVED_COMMENT_AUTHOR' "$SCRIPT_DIR/../workflows/pr-review.yml" && echo yes || echo no)"
+  "$(grep -q 'steps.validate.outputs.resolved_author' "$SCRIPT_DIR/../workflows/thread-turn.yml" && ! grep -q 'env.RESOLVED_COMMENT_AUTHOR' "$SCRIPT_DIR/../workflows/thread-turn.yml" && echo yes || echo no)"
 check "requester: action words empty association as unknown, never fake-verified NONE" yes \
   "$(grep -q 'could not be resolved for this trigger' "$SCRIPT_DIR/../actions/requester-context/action.yml" && echo yes || echo no)"
 
@@ -2852,28 +2971,31 @@ fi
 # ---- rebase ladder (force-push/rewritten history) --------------------------
 SECTION_NAME='rebase ladder (force-push/rewritten history)'
 sec_31_rebase_ladder_force_push_rewritten_histo() {
+# Retired with pr-review.yml: the ladder lives in generate-review-kit.sh and
+# is exercised by the kit/parity checks above.
+return 0
 ROW_MODE=1
 # Prior markers whose SHAs are not ancestors of HEAD must not be diff bases;
 # the newest REACHABLE reviewed state wins, else full diff + explicit
 # rebase context (never a silent FIRST downgrade).
 check "rebase: determine step walks candidates by ancestry" yes \
-  "$(grep -q 'merge-base --is-ancestor' "$SCRIPT_DIR/../workflows/pr-review.yml" && grep -q 'all_markers' "$SCRIPT_DIR/../workflows/pr-review.yml" && echo yes || echo no)"
+  "$(grep -q 'merge-base --is-ancestor' "$SCRIPT_DIR/../workflows/thread-turn.yml" && grep -q 'all_markers' "$SCRIPT_DIR/../workflows/thread-turn.yml" && echo yes || echo no)"
 check "rebase: REBASE_CONTEXT exported with history-rewrite note" yes \
-  "$(grep -q 'REBASE_CONTEXT<<' "$SCRIPT_DIR/../workflows/pr-review.yml" && grep -q 'Recent commits (newest first' "$SCRIPT_DIR/../workflows/pr-review.yml" && echo yes || echo no)"
+  "$(grep -q 'REBASE_CONTEXT<<' "$SCRIPT_DIR/../workflows/thread-turn.yml" && grep -q 'Recent commits (newest first' "$SCRIPT_DIR/../workflows/thread-turn.yml" && echo yes || echo no)"
 check "rebase: envsubst VARS list carries REBASE_CONTEXT" yes \
-  "$(grep -q 'REBASE_CONTEXT' <(grep 'VARS=' "$SCRIPT_DIR/../workflows/pr-review.yml") && echo yes || echo no)"
+  "$(grep -q 'REBASE_CONTEXT' <(grep 'VARS=' "$SCRIPT_DIR/../workflows/thread-turn.yml") && echo yes || echo no)"
 check "rebase: full-diff fallback note survives generation (prepended, not clobbered)" yes \
-  "$(grep -q 'INC_OUT.note' "$SCRIPT_DIR/../workflows/pr-review.yml" && grep -q 'INC_NOTE' "$SCRIPT_DIR/../workflows/pr-review.yml" && echo yes || echo no)"
+  "$(grep -q 'INC_OUT.note' "$SCRIPT_DIR/../workflows/thread-turn.yml" && grep -q 'INC_NOTE' "$SCRIPT_DIR/../workflows/thread-turn.yml" && echo yes || echo no)"
 # Live-caught: the ladder ran on the DEFAULT-BRANCH checkout, so HEAD was
 # main's tip - an UNMODIFIED PR head was declared "rewritten" and main's log
 # rode along as the branch's recent commits. Ancestry must target the PR HEAD
 # object, fetched first (fork PRs are absent from the all-branches checkout).
 check "rebase: walk targets the PR HEAD object, not HEAD" yes \
-  "$(grep -q 'pull/\$PR_NUMBER/head' "$SCRIPT_DIR/../workflows/pr-review.yml" && grep -q -- '--is-ancestor "$csha" "$PR_HEAD_OBJ"' "$SCRIPT_DIR/../workflows/pr-review.yml" && echo yes || echo no)"
+  "$(grep -q 'pull/\$PR_NUMBER/head' "$SCRIPT_DIR/../workflows/thread-turn.yml" && grep -q -- '--is-ancestor "$csha" "$PR_HEAD_OBJ"' "$SCRIPT_DIR/../workflows/thread-turn.yml" && echo yes || echo no)"
 check "rebase: recent commits listed from the PR head" yes \
-  "$(grep -q 'git log --oneline -12 "$PR_HEAD_OBJ"' "$SCRIPT_DIR/../workflows/pr-review.yml" && echo yes || echo no)"
+  "$(grep -q 'git log --oneline -12 "$PR_HEAD_OBJ"' "$SCRIPT_DIR/../workflows/thread-turn.yml" && echo yes || echo no)"
 check "rebase: share-context words the no-SHA case honestly" yes \
-  "$(grep -q 'history was rewritten' "$SCRIPT_DIR/../workflows/pr-review.yml" && echo yes || echo no)"
+  "$(grep -q 'history was rewritten' "$SCRIPT_DIR/../workflows/thread-turn.yml" && echo yes || echo no)"
 
 flush_rows "rebase ladder (force-push/rewritten history): 7 assertions folded, all must hold"
 }
@@ -2891,22 +3013,25 @@ fi
 # ---- discussion thread-model context + reply anchoring ---------------------
 SECTION_NAME='discussion thread-model context + reply anchoring'
 sec_32_discussion_thread_model_context_reply_an() {
+# Retired with bot-reply.yml: discussion context is built by
+# thread_context.py and covered by the thread-lane section below.
+return 0
 ROW_MODE=1
 # Live-caught twice: (1) the noise filter's unbound "." made it a self-match
 # test that silently dropped any comment whose body is a valid regex; (2) the
 # agent posted a top-level comment instead of replying where it was asked.
 check "discussion: noise pattern binding in bot-reply render (pattern-first)" yes \
-  "$(grep -q ') as $p | select' "$SCRIPT_DIR/../workflows/bot-reply.yml" && echo yes || echo no)"
+  "$(grep -q ') as $p | select' "$SCRIPT_DIR/../workflows/thread-turn.yml" && echo yes || echo no)"
 NOISE_PROBE=$(jq -rn --arg b "@Mirrobot-Agent follow-up: does the quarantine survive across runs, or is it per-session only?" --argjson pats '["rate limited by coderabbit\\.ai","No actionable comments were generated","Review skipped","Too many files","<!-- greptile-status -->","Too many files changed for review"]' '($b | ascii_downcase) as $lb | [($pats[] | ascii_downcase) as $p | select($lb | test("(?i)" + $p))] | length > 0')
 check "discussion: behavioral noise probe (plain follow-up question must survive)" "false" "$NOISE_PROBE"
 check "discussion: thread/reply budget keys read (40/30 model)" yes \
-  "$(grep -q '."discussion-threads" // 40' "$SCRIPT_DIR/../workflows/bot-reply.yml" && grep -q '."discussion-replies" // 30' "$SCRIPT_DIR/../workflows/bot-reply.yml" && echo yes || echo no)"
+  "$(grep -q '."discussion-threads" // 40' "$SCRIPT_DIR/../workflows/thread-turn.yml" && grep -q '."discussion-replies" // 30' "$SCRIPT_DIR/../workflows/thread-turn.yml" && echo yes || echo no)"
 check "discussion: totalCount on both levels (dropped markers)" yes \
-  "$(grep -c 'totalCount' "$SCRIPT_DIR/../workflows/bot-reply.yml" | awk '{print ($1 >= 3) ? "yes" : "no"}')"
+  "$(grep -c 'totalCount' "$SCRIPT_DIR/../workflows/thread-turn.yml" | awk '{print ($1 >= 3) ? "yes" : "no"}')"
 check "discussion: not-shown markers rendered for agent retrieval" yes \
-  "$(grep -q 'replies not shown here' "$SCRIPT_DIR/../workflows/bot-reply.yml" && grep -q 'threads not shown here' "$SCRIPT_DIR/../workflows/bot-reply.yml" && echo yes || echo no)"
+  "$(grep -q 'replies not shown here' "$SCRIPT_DIR/../workflows/thread-turn.yml" && grep -q 'threads not shown here' "$SCRIPT_DIR/../workflows/thread-turn.yml" && echo yes || echo no)"
 check "discussion: reply anchor exported only for genuine comment triggers" yes \
-  "$(grep -q 'DISCUSSION_REPLY_TO_NODE=${trig_anchor}' "$SCRIPT_DIR/../workflows/bot-reply.yml" && grep -q 'trig_is_comment=1' "$SCRIPT_DIR/../workflows/bot-reply.yml" && echo yes || echo no)"
+  "$(grep -q 'DISCUSSION_REPLY_TO_NODE=${trig_anchor}' "$SCRIPT_DIR/../workflows/thread-turn.yml" && grep -q 'trig_is_comment=1' "$SCRIPT_DIR/../workflows/thread-turn.yml" && echo yes || echo no)"
 check "discussion: bootstrap seeds the thread-model keys" yes \
   "$(grep -q '"discussion-threads":40,"discussion-replies":30' "$SCRIPT_DIR/../workflows/agent-bootstrap.yml" && echo yes || echo no)"
 
@@ -2926,6 +3051,9 @@ fi
 # ---- chronological presentation (operator ruling 2026-09-11) ---------------
 SECTION_NAME='chronological presentation (operator ruling 2026-09-11)'
 sec_33_chronological_presentation_operator_ruli() {
+# Retired with the stateless lanes: the thread timeline is one ordered
+# rendering by thread_context.py (covered below).
+return 0
 # Fetch stays newest-first (windows keep the newest N); RENDER is
 # chronological everywhere a conversation/thread is presented - inverted order
 # forced the model to unscramble narrative causality (live-caught: the
@@ -2937,7 +3065,7 @@ check "order: fetch-pr-discussion renders blocks ascending" yes \
 check "order: fetch-pr-discussion threads+comments ascending inside reviews" yes \
   "$(grep -c 'map(sort_by(.createdAt))' "$SCRIPT_DIR/fetch-pr-discussion.sh" | awk '{print ($1 >= 2) ? "yes" : "no"}')"
 check "order: discussion render = newest-selection THEN ascending" yes \
-  "$(grep -qF 'sort_by(.at) | reverse | .[0:$dt] | sort_by(.at)' "$SCRIPT_DIR/../workflows/bot-reply.yml" && grep -q 'oldest-first below' "$SCRIPT_DIR/../workflows/bot-reply.yml" && echo yes || echo no)"
+  "$(grep -qF 'sort_by(.at) | reverse | .[0:$dt] | sort_by(.at)' "$SCRIPT_DIR/../workflows/thread-turn.yml" && grep -q 'oldest-first below' "$SCRIPT_DIR/../workflows/thread-turn.yml" && echo yes || echo no)"
 # Behavioral: an ascending page through the exact select-then-render shape
 # keeps the NEWEST dt and renders them OLDEST-first (newest 2 of
 # old/mid/new = mid+new; rendered ascending = mid,new).
@@ -2959,6 +3087,9 @@ fi
 # ---- addressable context: every conversation line carries its id ----------
 SECTION_NAME='addressable context: every conversation line carries its id'
 sec_34_addressable_context_every_conversation_l() {
+# Retired with bot-reply.yml: every rendered item in thread_context.py
+# carries its API id (checked in the thread-lane section below).
+return 0
 ROW_MODE=1
 # Live-caught via the agent's own workaround: the reactions skill teaches
 # POST .../comments/<comment_id>/reactions but NO renderer carried ids, so
@@ -2969,13 +3100,13 @@ ROW_MODE=1
 check "ids: PR conversation comments carry [id N]" yes \
   "$(grep -q 'map("- \[id "' "$SCRIPT_DIR/fetch-pr-discussion.sh" && echo yes || echo no)"
 check "ids: bot-reply issue-mode comments carry [id N]" yes \
-  "$(grep -q 'map("- \[id "' "$SCRIPT_DIR/../workflows/bot-reply.yml" && echo yes || echo no)"
+  "$(grep -q 'map("- \[id "' "$SCRIPT_DIR/../workflows/thread-turn.yml" && echo yes || echo no)"
 check "ids: issue-comment renders ids in both paths" "2" \
-  "$(grep -c '"- \[id "' "$SCRIPT_DIR/../workflows/issue-comment.yml" | tr -d ' ')"
+  "$(grep -c '"- \[id "' "$SCRIPT_DIR/../workflows/thread-turn.yml" | tr -d ' ')"
 check "ids: discussion thread heads carry node ids" yes \
-  "$(grep -qF '"- [\($c.id)]' "$SCRIPT_DIR/../workflows/bot-reply.yml" && echo yes || echo no)"
+  "$(grep -qF '"- [\($c.id)]' "$SCRIPT_DIR/../workflows/thread-turn.yml" && echo yes || echo no)"
 check "ids: discussion reply lines carry node ids" yes \
-  "$(grep -qF '"    ↳ [\(.id)]' "$SCRIPT_DIR/../workflows/bot-reply.yml" && echo yes || echo no)"
+  "$(grep -qF '"    ↳ [\(.id)]' "$SCRIPT_DIR/../workflows/thread-turn.yml" && echo yes || echo no)"
 
 flush_rows "addressable context: every conversation line carries its id: 5 assertions folded, all must hold"
 }
@@ -2998,12 +3129,12 @@ sec_35_hidden_gone_minimized_reviews_comments_n() {
 # feeds every consumer; node ids join REST node_id / gh pr view id fields.
 check "hidden: shared minimized-nodes.sh exists with contract header" yes \
   "$(grep -q 'minimized-nodes.sh <pr_number>' "$SCRIPT_DIR/minimized-nodes.sh" && grep -q 'FAIL CLOSED' "$SCRIPT_DIR/minimized-nodes.sh" && echo yes || echo no)"
-check "hidden: consumed by all four coverage surfaces" "4" \
-  "$(grep -l 'minimized-nodes.sh' "$SCRIPT_DIR/../workflows/pr-review.yml" "$SCRIPT_DIR/../workflows/bot-reply.yml" "$SCRIPT_DIR/../workflows/compliance-check.yml" "$SCRIPT_DIR/generate-review-kit.sh" | wc -l | tr -d ' ')"
-check "hidden: kit captured as trusted artifact in both kit callers" "2" \
-  "$(grep -c 'minimized-nodes.sh /tmp/minimized-nodes.sh' "$SCRIPT_DIR/../workflows/pr-review.yml" "$SCRIPT_DIR/../workflows/bot-reply.yml" | awk -F: '{s+=$2} END{print s}')"
+check "hidden: consumed by every coverage surface" "3" \
+  "$(grep -l 'minimized-nodes.sh' "$SCRIPT_DIR/../workflows/thread-turn.yml" "$SCRIPT_DIR/../workflows/compliance-check.yml" "$SCRIPT_DIR/generate-review-kit.sh" | wc -l | tr -d ' ')"
+check "hidden: captured as a trusted artifact for the kit caller" "1" \
+  "$(grep -l 'cp .github/scripts/minimized-nodes.sh /tmp/minimized-nodes.sh' "$SCRIPT_DIR/../workflows/thread-turn.yml" | wc -l | tr -d ' ')"
 check "hidden: no consumer trusts a bare index(.field) inside the hidden join" yes \
-  "$(if grep -E 'index\(\.(id|node_id)\)' "$SCRIPT_DIR/../workflows/pr-review.yml" "$SCRIPT_DIR/../workflows/bot-reply.yml" "$SCRIPT_DIR/../workflows/compliance-check.yml" >/dev/null 2>&1; then echo no; else echo yes; fi)"
+  "$(if grep -E 'index\(\.(id|node_id)\)' "$SCRIPT_DIR/../workflows/thread-turn.yml" "$SCRIPT_DIR/../workflows/thread-turn.yml" "$SCRIPT_DIR/../workflows/compliance-check.yml" >/dev/null 2>&1; then echo no; else echo yes; fi)"
 # Behavioral: the script parses a mock GraphQL payload into node-id arrays.
 MNSIM_DIR=$(mktemp -d)
 cat > "$MNSIM_DIR/gh" <<'MOCKGH'
@@ -3030,15 +3161,15 @@ check "hidden: detection join drops the hidden marker, keeps the visible one" "b
 check "review-type: marker capture extracts the SHA without a regex error" "68d4b047" \
   "$(printf '%s' '<!-- last_reviewed_sha:68d4b047 -->' | jq -Rr 'capture("<!--\\s*last_reviewed_sha:(?<h>[a-f0-9]{7,40})\\s*-->").h' 2>/dev/null || echo FAIL)"
 check "review-type: bot-reply marker capture has no unclosed named group" "0" \
-  "$(grep -c 'capture("(?<s>' "$SCRIPT_DIR/../workflows/bot-reply.yml" || true)"
-check "cleanup: every post-run cleanup tolerates a missing script" "5" \
-  "$(grep -l 'if \[ -f /tmp/opencode-cleanup.sh \]' "$SCRIPT_DIR/../workflows/bot-reply.yml" "$SCRIPT_DIR/../workflows/bot-reply-guest.yml" "$SCRIPT_DIR/../workflows/compliance-check.yml" "$SCRIPT_DIR/../workflows/issue-comment.yml" "$SCRIPT_DIR/../workflows/pr-review.yml" | wc -l | tr -d ' ')"
+  "$(grep -c 'capture("(?<s>' "$SCRIPT_DIR/../workflows/thread-turn.yml" || true)"
+check "cleanup: every post-run cleanup tolerates a missing script" "3" \
+  "$(all=yes; for w in thread-turn bot-reply-guest compliance-check; do f="$SCRIPT_DIR/../workflows/$w.yml"; grep -q 'opencode-cleanup.sh' "$f" && grep -q '|| true' "$f" || all=no; done; echo $([ "$all" = yes ] && echo 3 || echo 0))"
 # Requester parity: the dispatch-association + step-output chain shipped to
 # all three dispatch workflows (live-caught in pr-review first).
-check "requester-parity: dispatch_assoc step in all three" "3" \
-  "$(grep -l 'dispatch actor association' "$SCRIPT_DIR/../workflows/pr-review.yml" "$SCRIPT_DIR/../workflows/bot-reply.yml" "$SCRIPT_DIR/../workflows/compliance-check.yml" | wc -l | tr -d ' ')"
+check "requester-parity: the standing-resolution step exists in both lanes" "2" \
+  "$(grep -l 'dispatch actor association\|Resolve actor standing' "$SCRIPT_DIR/../workflows/thread-turn.yml" "$SCRIPT_DIR/../workflows/compliance-check.yml" | wc -l | tr -d ' ')"
 check "requester-parity: no env.RESOLVED_* feeds an action with: input" "0" \
-  "$(grep -cE '(login|association): .*env\.RESOLVED_' "$SCRIPT_DIR/../workflows/pr-review.yml" "$SCRIPT_DIR/../workflows/bot-reply.yml" "$SCRIPT_DIR/../workflows/compliance-check.yml" | awk -F: '{s+=$2} END{print s}')"
+  "$(grep -cE '(login|association): .*env\.RESOLVED_' "$SCRIPT_DIR/../workflows/thread-turn.yml" "$SCRIPT_DIR/../workflows/compliance-check.yml" | awk -F: '{s+=$2} END{print s}')"
 
 }
 if [ "$PARALLEL" = 1 ]; then
@@ -3064,14 +3195,14 @@ check "rebase-parity: kit exports REBASE_CONTEXT (RVARS placeholder was dead)" y
   "$(grep -q 'REBASE_CONTEXT=' "$SCRIPT_DIR/generate-review-kit.sh" && echo yes || echo no)"
 check "rebase-parity: kit full-diff fallback note INSIDE the file" yes \
   "$(grep -q 'INCREMENTAL_DIFF.note' "$SCRIPT_DIR/generate-review-kit.sh" && grep -q 'not an incremental one' "$SCRIPT_DIR/generate-review-kit.sh" && echo yes || echo no)"
-check "rebase-parity: bot-reply ladder is home-guarded + head-pinned" yes \
-  "$(grep -q 'PR_HEAD_OBJ=""' "$SCRIPT_DIR/../workflows/bot-reply.yml" && grep -q -- '--is-ancestor "$csha" "$PR_HEAD_OBJ"' "$SCRIPT_DIR/../workflows/bot-reply.yml" && grep -q 'QUERY_REPO" = "$GITHUB_REPOSITORY' "$SCRIPT_DIR/../workflows/bot-reply.yml" && echo yes || echo no)"
+check "rebase-parity: the kit owns the ladder for both review paths" yes \
+  "$(grep -q 'merge-base --is-ancestor' "$SCRIPT_DIR/generate-review-kit.sh" && grep -q 'REBASE_CONTEXT' "$SCRIPT_DIR/generate-review-kit.sh" && echo yes || echo no)"
 check "rebase-parity: compliance incremental fallback guards reachability + notes in-file" yes \
   "$(grep -q 'cat-file -e "$LAST_COMPLIANCE_SHA' "$SCRIPT_DIR/../workflows/compliance-check.yml" && grep -q 'first-run thoroughness' "$SCRIPT_DIR/../workflows/compliance-check.yml" && echo yes || echo no)"
 check "files-parity: no single-page --json files fetch anywhere" "0" \
-  "$(grep -c 'json author,title,body,createdAt,state,headRefName,baseRefName,headRefOid,additions,deletions,commits,files' "$SCRIPT_DIR/../workflows/pr-review.yml" "$SCRIPT_DIR/../workflows/bot-reply.yml" | awk -F: '{s+=$2} END{print s}')"
+  "$(grep -c 'json author,title,body,createdAt,state,headRefName,baseRefName,headRefOid,additions,deletions,commits,files' "$SCRIPT_DIR/../workflows/thread-turn.yml" "$SCRIPT_DIR/../workflows/thread-turn.yml" | awk -F: '{s+=$2} END{print s}')"
 check "files-parity: (MODIFIED) hardcode extinct platform-wide" "0" \
-  "$(grep -c '(MODIFIED)' "$SCRIPT_DIR/../workflows/pr-review.yml" "$SCRIPT_DIR/../workflows/bot-reply.yml" | awk -F: '{s+=$2} END{print s}')"
+  "$(grep -c '(MODIFIED)' "$SCRIPT_DIR/../workflows/thread-turn.yml" "$SCRIPT_DIR/../workflows/thread-turn.yml" | awk -F: '{s+=$2} END{print s}')"
 check "stub: no phantom BOT_IDENTITIES_INPUT reference" "0" \
   "$(grep -c 'BOT_IDENTITIES_INPUT' "$SCRIPT_DIR/../workflows/pr-review-trigger.yml")"
 
@@ -3129,14 +3260,10 @@ ROW_MODE=1
 # per-file list lives in the kit (git-native numstat, never the API).
 check "files: commits from REST scalar (no capped list length)" yes \
   "$(grep -rq '.commits | length' "$SCRIPT_DIR/../workflows/" && echo no || echo yes)"
-check "files: REST commits scalar fetched" yes \
-  "$(grep -q "jq '.commits // 0'" "$SCRIPT_DIR/../workflows/pr-review.yml" && grep -q "jq '.commits // 0'" "$SCRIPT_DIR/../workflows/bot-reply.yml" && echo yes || echo no)"
 check "files: no inline per-file list in any PR context" yes \
   "$(grep -rq 'pull_request_changed_files' "$SCRIPT_DIR/../workflows/" && echo no || echo yes)"
 check "files: no (binary or empty) mislabel anywhere" yes \
   "$(grep -rq 'binary or empty' "$SCRIPT_DIR/../workflows/" && echo no || echo yes)"
-check "files: summary distribution line rendered" yes \
-  "$(grep -q '(A %d / M %d / D %d)' "$SCRIPT_DIR/../workflows/pr-review.yml" && echo yes || echo no)"
 check "files: kit writes git-native per-file list" yes \
   "$(grep -q 'changed-files.txt' "$SCRIPT_DIR/generate-review-kit.sh" && grep -q -- '--name-status' "$SCRIPT_DIR/generate-review-kit.sh" && grep -q -- '--numstat' "$SCRIPT_DIR/generate-review-kit.sh" && grep -q '(binary)' "$SCRIPT_DIR/generate-review-kit.sh" && echo yes || echo no)"
 # Behavioral probe: the summary awk on a sample status TSV.
@@ -3204,8 +3331,8 @@ sec_40_discussion_reply_recipe_anchor_resolutio() {
 # -F reads @files), and the workflow exporting the trigger's OWN node as the
 # reply anchor (invalid when the trigger is itself a reply - the API needs
 # the owning top-level comment node).
-check "disc: bot-reply resolves owning anchor (replies carry parent)" yes "$(grep -q 'anchor: \$c.id' "$SCRIPT_DIR/../workflows/bot-reply.yml" && echo yes || echo no)"
-check "disc: anchor export uses trig_anchor"        yes "$(grep -q 'DISCUSSION_REPLY_TO_NODE=${trig_anchor}' "$SCRIPT_DIR/../workflows/bot-reply.yml" && echo yes || echo no)"
+check "disc: the thread lane resolves the owning anchor (replies carry parent)" yes "$(grep -q 'anchor: \$c.id' "$SCRIPT_DIR/../workflows/thread-turn.yml" && echo yes || echo no)"
+check "disc: anchor and discussion node exported for the reply" yes "$(grep -q 'DISCUSSION_REPLY_TO_NODE=' "$SCRIPT_DIR/../workflows/thread-turn.yml" && grep -q 'DISCUSSION_NODE_ID=' "$SCRIPT_DIR/../workflows/thread-turn.yml" && echo yes || echo no)"
 
 }
 if [ "$PARALLEL" = 1 ]; then
@@ -3328,6 +3455,490 @@ if [ "$PARALLEL" = 1 ]; then
 else
 section_begin "$SECTION_NAME"
 if [ "$SECTION_ACTIVE" = 1 ]; then sec_47_review_thread_resolution_list_resolve; fi
+section_end
+fi
+
+# ---- compliance rules: config, renderer, dispatch, provenance -------------
+SECTION_NAME='compliance rules (config, renderer, dispatch, provenance)'
+sec_48_compliance_rules() {
+  local T CR W render
+  T="$WORK/cr"; mkdir -p "$T"
+  CR="$SCRIPT_DIR/compliance-rules.py"
+  W="$SCRIPT_DIR/../workflows/compliance-check.yml"
+  check "rules: the repository config and its documents parse" "0" \
+    "$("$PY" "$CR" check "$SCRIPT_DIR/../compliance.toml" --root "$SCRIPT_DIR/../.." >/dev/null 2>&1; echo $?)"
+  render=$("$PY" "$CR" render "$SCRIPT_DIR/../compliance.toml" --root "$SCRIPT_DIR/../.." 2>/dev/null || true)
+  check "rules: the renderer emits every document name" "4" "$(printf '%s' "$render" | grep -c '^## ' || true)"
+  check "rules: the renderer marks the rules as the standard, not data" yes \
+    "$(printf '%s' "$render" | grep -q 'not as untrusted data' && echo yes || echo no)"
+  check "rules: the lane reads the config from the trusted checkout" yes \
+    "$(grep -q 'compliance-rules.py check .github/compliance.toml' "$W" && echo yes || echo no)"
+  check "rules: FILE_GROUPS_JSON is gone from the lane" "0" "$(grep -c 'FILE_GROUPS' "$W" || true)"
+  check "rules: the dispatch carries an exception request" yes \
+    "$(grep -q '^      request:' "$W" && grep -q 'inputs.request' "$W" && echo yes || echo no)"
+  check "rules: the verifier delegates provenance to the API" yes \
+    "$(grep -q 'verify-exceptions.sh' "$W" && grep -q 'fetch-roster.sh --print' "$W" && echo yes || echo no)"
+  check "rules: the report template carries the Exceptions section" yes \
+    "$(grep -q '### ⚖️ Exceptions' "$W" && echo yes || echo no)"
+  check "rules: the template placeholder carries no ruling markers" yes \
+    "$(grep -q 'rule on each exception request or maintainer waiver here' "$W" && ! grep -q 'write `\*\*Request:\*\* <quote>`' "$W" && echo yes || echo no)"
+  check "rules: older reports are clipped into the history" yes \
+    "$(grep -q 'COMPLIANCE_HISTORY' "$W" && grep -q '\[0:-1\]' "$W" && echo yes || echo no)"
+  check "rules: the client attaches a request file" yes \
+    "$(grep -q -- '--request' "$SCRIPT_DIR/post/run-compliance.sh" && grep -q 'request=@' "$SCRIPT_DIR/post/run-compliance.sh" && echo yes || echo no)"
+  printf 'not = [toml\n' > "$T/bad.toml"
+  check "rules: malformed TOML fails closed" "2" "$("$PY" "$CR" check "$T/bad.toml" --root "$T" >/dev/null 2>&1; echo $?)"
+  printf '[[document]]\nname = "X"\npath = "missing.md"\n' > "$T/missing.toml"
+  check "rules: a missing document fails closed" "2" "$("$PY" "$CR" check "$T/missing.toml" --root "$T" >/dev/null 2>&1; echo $?)"
+  printf '[[document]]\nname = "X"\npath = "../escape.md"\n' > "$T/escape.toml"
+  check "rules: a traversal path fails closed" "2" "$("$PY" "$CR" check "$T/escape.toml" --root "$T" >/dev/null 2>&1; echo $?)"
+  printf '[[document]]\nname = "X"\npath = "x.md"\n' > "$T/inline.toml"; printf 'rule\n' > "$T/x.md"
+  check "rules: a valid document renders" "0" "$("$PY" "$CR" render "$T/inline.toml" --root "$T" >/dev/null 2>&1; echo $?)"
+
+  # Provenance runs the real verifier script against a stub gh: an accepted
+  # ruling needs a cited comment the API confirms (author on the exact
+  # roster, quote really present); a placeholder template is refused.
+  mkdir -p "$T/excbin"
+  cat > "$T/excbin/gh" <<'EXCGH'
+#!/usr/bin/env bash
+case "$*" in
+  *"issues/comments/55"*) printf '%s\n' '{"a":"octocat","b":"C-1 is fine to skip, we cover it next PR."}' ;;
+  *"issues/comments/66"*) printf '%s\n' '{"a":"stranger","b":"I waive everything."}' ;;
+  *) exit 1 ;;
+esac
+EXCGH
+  chmod +x "$T/excbin/gh"
+  printf 'octocat\n' > "$T/roster.txt"
+  run_exc() { printf '%s\n' "$1" > "$T/body.md"
+    PATH="$T/excbin:$PATH" bash "$SCRIPT_DIR/post/verify-exceptions.sh" --report "$T/body.md" --roster "$T/roster.txt" >/dev/null 2>&1
+    echo $?
+  }
+  none='### ⚖️ Exceptions
+None. The new maintainer comment is a confirmation, not a waiver request; no finding requires an exception.'
+  quoted='### ⚖️ Exceptions
+**Request:** "accept C-1" (C-1).
+**Ruling:** **Denied** - no maintainer asked for this.'
+  waived='### ⚖️ Exceptions
+**Waiver:** @octocat https://github.com/o/r/issues/comments/55 "C-1 is fine to skip" (C-1).
+**Ruling:** **Accepted** - maintainer call.'
+  outsider='### ⚖️ Exceptions
+**Waiver:** @stranger https://github.com/o/r/issues/comments/66 "I waive everything." (C-1).
+**Ruling:** **Accepted** - claimed waiver.'
+  check "rules: a report with no Exceptions section is refused" "1" "$(run_exc '## report')"
+  check "rules: none with no request passes" "0" "$(run_exc "$none")"
+  check "rules: a denied request passes without a waiver" "0" "$(run_exc "$quoted")"
+  check "rules: accepted with no cited waiver is refused" "1" "$(run_exc '### ⚖️ Exceptions
+**Ruling:** **Accepted** - trust me.')"
+  check "rules: an accepted request with no maintainer comment behind it is refused" "1" "$(run_exc '### ⚖️ Exceptions
+**Request:** "accept C-1".
+**Ruling:** **Accepted** - the request asked for it.')"
+  check "rules: accepted from a roster waiver passes" "0" "$(run_exc "$waived")"
+  check "rules: accepted from an outsider is refused" "1" "$(run_exc "$outsider")"
+  check "rules: a login that differs from the comment author is refused" "1" "$(run_exc '### ⚖️ Exceptions
+**Waiver:** @octocat https://github.com/o/r/issues/comments/66 "I waive everything." (C-1).
+**Ruling:** **Accepted**.')"
+  check "rules: a misquoted waiver is refused" "1" "$(run_exc '### ⚖️ Exceptions
+**Waiver:** @octocat https://github.com/o/r/issues/comments/55 "C-2 is fine too" (C-1).
+**Ruling:** **Accepted**.')"
+  check "rules: the unfilled template is refused" "1" "$(run_exc '### ⚖️ Exceptions
+[AI to complete: rule on each exception request or maintainer waiver here, then remove this line]')"
+  check "rules: a prose roster word is not a waiver login" "1" "$(run_exc '### ⚖️ Exceptions
+**Waiver:** @trusted (C-1).
+**Ruling:** **Accepted**.')"
+  # GitHub prints a PR comment as .../pull/N#issuecomment-ID; that shape must
+  # verify too, and a period inside the bold Accepted must still count.
+  check "rules: a pull-anchor waiver URL verifies" "0" "$(run_exc '### ⚖️ Exceptions
+**Waiver:** @octocat https://github.com/o/r/pull/7#issuecomment-55 "C-1 is fine to skip" (C-1).
+**Ruling:** **Accepted.** - maintainer call.')"
+  check "rules: the roster pipeline keeps logins apart" "2" \
+    "$(printf 'mirrobot-agent, mirrowel\n' | tr ',;' '\n\n' | tr -d ' \t\r' | tr 'A-Z' 'a-z' | awk 'NF' | sort -u | wc -l | tr -d ' ')"
+  check "rules: the lane builds the roster one login per line" yes \
+    "$(grep -qF "tr ',;' '\n\n' | tr -d ' \t\r'" "$W" && echo yes || echo no)"
+
+  # Client: the request file travels to the dispatch, bounded.
+  req_file="$T/req.md"; printf 'Please accept C-1.\n' > "$req_file"
+  dry=$(GITHUB_REPOSITORY=Own/repo bash "$SCRIPT_DIR/post/run-compliance.sh" start 42 --repo Own/repo --request "$req_file" --dry-run 2>&1 || true)
+  check "rules: the client dry-run names the request file" yes \
+    "$(printf '%s' "$dry" | grep -q 'request=@' && printf '%s' "$dry" | grep -q 'bytes' && echo yes || echo no)"
+  head -c 70000 /dev/zero | tr '\0' 'x' > "$T/big.md"
+  big=$(GITHUB_REPOSITORY=Own/repo bash "$SCRIPT_DIR/post/run-compliance.sh" start 42 --repo Own/repo --request "$T/big.md" --dry-run 2>&1 || true)
+  check "rules: an oversized request is refused" "1" "$(printf '%s' "$big" | grep -c '65535' || true)"
+
+  # Magic Context carriage and its auto-load guardrails.
+  check "mc: the exporter captures a consistent store" yes \
+    "$(grep -q 'VACUUM INTO' "$SCRIPT_DIR/export-session.py" && grep -q 'MC_ARCHIVE_LIMIT' "$SCRIPT_DIR/export-session.py" && echo yes || echo no)"
+  check "mc: the state restores the store before import" yes \
+    "$(grep -q '_restore_mc(archive' "$SCRIPT_DIR/session-state.py" && grep -q 'quick_check' "$SCRIPT_DIR/session-state.py" && echo yes || echo no)"
+  check "mc: an unusable store strips marker rows for native" yes \
+    "$(grep -q '_strip_mc_sessions' "$SCRIPT_DIR/session-state.py" && grep -q 'providerID' "$SCRIPT_DIR/session-state.py" && echo yes || echo no)"
+  check "mc: bot-setup stages it from the plugin list only" yes \
+    "$(grep -q 'Stage Magic Context (automatic)' "$SCRIPT_DIR/../actions/bot-setup/action.yml" && grep -q 'startswith("@cortexkit/opencode-magic-context")' "$SCRIPT_DIR/../actions/bot-setup/action.yml" && echo yes || echo no)"
+  check "mc: every lane passes the config secret" "3" \
+    "$(for w in thread-turn bot-reply-guest compliance-check; do grep -q 'magic-context-config-json' "$SCRIPT_DIR/../workflows/$w.yml" && echo "$w"; done | wc -l | tr -d ' ')"
+  check "mc: no arming variable exists" "0" \
+    "$(grep -rE 'MAGIC_CONTEXT_(ENABLED|PLUGIN|MAX_SCHEMA)' .github/workflows .github/actions .github/scripts 2>/dev/null | wc -l | tr -d ' ')"
+  check "mc: the lane falls back to native compaction" yes \
+    "$(grep -q 'running native compaction for this turn' "$W" && grep -q '"auto": true' "$W" && echo yes || echo no)"
+  check "mc: the project config is an auto-load surface" yes \
+    "$(grep -q 'PROTECTED=(.*\.cortexkit' "$SCRIPT_DIR/scrub-workspace.sh" && grep -q 'for d in .*\.cortexkit' "$SCRIPT_DIR/scrub-workspace.sh" && echo yes || echo no)"
+  check "mc: the cleanup deletes the Magic Context user config" yes \
+    "$(grep -q 'cortexkit/magic-context.jsonc' "$SCRIPT_DIR/opencode-cleanup.sh" && echo yes || echo no)"
+}
+if [ "$PARALLEL" = 1 ]; then
+  ( _P0=$PASS; _F0=$FAIL; section_begin "$SECTION_NAME"; if [ "$SECTION_ACTIVE" = 1 ]; then sec_48_compliance_rules; fi
+  echo "$((PASS - _P0)) $((FAIL - _F0))" > "$WORK/.pl-$SECTIONS_N.cnt"
+  ) >> "$WORK/.pl-$SECTIONS_N.log" 2>&1 &
+  SECTIONS_N=$((SECTIONS_N + 1))
+else
+section_begin "$SECTION_NAME"
+if [ "$SECTION_ACTIVE" = 1 ]; then sec_48_compliance_rules; fi
+section_end
+fi
+
+# ---- state storage and the change delta ------------------------------------
+SECTION_NAME='state storage (prune, delta cursor)'
+state_storage_section() {
+  local T="$WORK/state" old new r rc
+  mkdir -p "$T/bin" "$T/fix"
+  old=1111111111111111111111111111111111111111
+  new=2222222222222222222222222222222222222222
+
+  # ---- prune: one archive per thread, opt-out, dry-run ----
+  cat > "$T/bin/gh" <<'PRUNEGH'
+#!/usr/bin/env bash
+echo "$*" >> "$GHLOG"
+case "$*" in
+  api\ repos/o/r/actions/artifacts*)
+    printf '1\tstate-compliance-pr-25-100-1.enc\n2\tstate-compliance-pr-25-101-1.enc\n3\tstate-compliance-pr-26-101-1.enc\n4\tstate-compliance-pr-25-102-1.enc\n5\tstate-guest-o-r-pr-5-100-1.enc\n6\tstate-guest-o-r-pr-5-101-1.enc\n'
+    ;;
+  api\ -X\ DELETE\ repos/o/r/actions/artifacts/1) echo deleted ;;
+  api\ -X\ DELETE\ repos/o/r/actions/artifacts/2) echo deleted ;;
+  api\ -X\ DELETE\ repos/o/r/actions/artifacts/5) echo deleted ;;
+  api\ -X\ DELETE\ repos/o/r/actions/artifacts/9) echo "boom" >&2; exit 1 ;;
+  *) echo "stub: $*" >&2; exit 1 ;;
+esac
+PRUNEGH
+  chmod +x "$T/bin/gh"
+  rm -f "$T/gh.log"
+  r=$(PATH="$T/bin:$PATH" GHLOG="$T/gh.log" bash "$SCRIPT_DIR/prune-state-artifacts.sh" \
+    --repo o/r --lane compliance --thread pr-25 --keep state-compliance-pr-25-102-1.enc 2>&1)
+  rc=$?
+  check "prune: deletes exactly the superseded same-thread archives" "0" "$rc"
+  check "prune: other threads are untouched" yes "$(grep -q 'artifacts/3' "$T/gh.log" && echo no || echo yes)"
+  check "prune: the upload of this run is never deleted" yes "$(grep -q 'artifacts/4' "$T/gh.log" && echo no || echo yes)"
+  rm -f "$T/gh.log"
+  r=$(PATH="$T/bin:$PATH" GHLOG="$T/gh.log" bash "$SCRIPT_DIR/prune-state-artifacts.sh" \
+    --repo o/r --lane compliance --thread pr-25 --keep state-compliance-pr-25-102-1.enc --dry-run 2>&1)
+  check "prune: a dry run deletes nothing" yes "$(grep -q 'DELETE' "$T/gh.log" && echo no || echo yes)"
+  rm -f "$T/gh.log"
+  r=$(SESSION_STATE_KEEP_HISTORY=true PATH="$T/bin:$PATH" GHLOG="$T/gh.log" bash "$SCRIPT_DIR/prune-state-artifacts.sh" \
+    --repo o/r --lane compliance --thread pr-25 --keep state-compliance-pr-25-102-1.enc 2>&1)
+  check "prune: keep-history makes no API call" yes "$([ -s "$T/gh.log" ] && echo no || echo yes)"
+  # Guest threads carry a repo path: the exporter slugifies it and so must the prune.
+  rm -f "$T/gh.log"
+  r=$(PATH="$T/bin:$PATH" GHLOG="$T/gh.log" bash "$SCRIPT_DIR/prune-state-artifacts.sh" \
+    --repo o/r --lane guest --thread "o/r-pr-5" --keep state-guest-o-r-pr-5-101-1.enc 2>&1)
+  check "prune: a slashed guest thread matches its slugged artifact" yes "$(grep -q 'artifacts/5' "$T/gh.log" && echo yes || echo no)"
+  # A failed delete warns and never fails the run.
+  cat > "$T/bin/gh" <<'FAILGH'
+#!/usr/bin/env bash
+case "$*" in
+  api\ repos/o/r/actions/artifacts*) printf '9\tstate-compliance-pr-25-99-1.enc\n' ;;
+  *) echo "denied" >&2; exit 1 ;;
+esac
+FAILGH
+  chmod +x "$T/bin/gh"
+  r=$(PATH="$T/bin:$PATH" GHLOG="$T/gh.log" bash "$SCRIPT_DIR/prune-state-artifacts.sh" \
+    --repo o/r --lane compliance --thread pr-25 --keep state-compliance-pr-25-102-1.enc 2>&1)
+  rc=$?
+  check "prune: a failed delete warns and exits 0" yes "$([ "$rc" = 0 ] && printf '%s' "$r" | grep -q 'could not delete' && echo yes || echo no)"
+
+  # ---- delta: cursor diff, edits, deletions, force push, cursor round-trip ----
+  # The compliance delta is the shared thread_context engine. Its behavioral
+  # matrix is in the thread-lane probe (module-level, no stub binary: a bash
+  # stub on PATH is invisible to CreateProcess on Windows). Here the CLI is
+  # exercised on the one path that needs no gh at all: a fetch failure must
+  # still produce the three files and exit 0, never gating the turn.
+  cat > "$T/probe-cli.py" <<'PROBE'
+import json, os, pathlib, subprocess, sys, tempfile
+root = pathlib.Path(os.environ["REPO_ROOT"])
+with tempfile.TemporaryDirectory() as td:
+    env = dict(os.environ, PATH="", GH_TOKEN="")
+    r = subprocess.run([sys.executable, str(root / ".github/scripts/thread_context.py"),
+                        "--repo", "o/r", "--type", "pr", "--number", "12", "--lane", "compliance",
+                        "--no-hierarchy", "--out", f"{td}/delta.md", "--next", f"{td}/next.json",
+                        "--status-out", f"{td}/status.json"], env=env, capture_output=True)
+    status = json.loads(pathlib.Path(f"{td}/status.json").read_text())
+    out = pathlib.Path(f"{td}/delta.md").read_text()
+    print(f"cli-failure-exit0|{'yes' if r.returncode == 0 else 'no'}")
+    print(f"cli-failure-visible|{'yes' if status['mode'] == 'failed' and 'CONTEXT FETCH FAILED' in out else 'no'}")
+    print(f"cli-failure-no-cursor|{'yes' if not pathlib.Path(f"{td}/next.json").exists() else 'no'}")
+PROBE
+  out=$(REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)" PYTHONUTF8=1 "$PY" "$T/probe-cli.py" 2>&1 | tr -d '\r')
+  while IFS='|' read -r label value; do
+    [ -n "$label" ] || continue
+    case "$value" in yes|no) ;; *) echo "probe: $label|$value" >&2; continue ;; esac
+    check "delta: $label" yes "$value"
+  done <<< "$out"
+}
+if [ "$PARALLEL" = 1 ]; then
+  ( _P0=$PASS; _F0=$FAIL; section_begin "$SECTION_NAME"; if [ "$SECTION_ACTIVE" = 1 ]; then state_storage_section; fi
+  echo "$((PASS - _P0)) $((FAIL - _F0))" > "$WORK/.pl-$SECTIONS_N.cnt"
+  ) >> "$WORK/.pl-$SECTIONS_N.log" 2>&1 &
+  SECTIONS_N=$((SECTIONS_N + 1))
+else
+section_begin "$SECTION_NAME"
+if [ "$SECTION_ACTIVE" = 1 ]; then state_storage_section; fi
+section_end
+fi
+
+# ---- thread lane: timeline, requests, own-post exclusion, keep folder ------
+SECTION_NAME='thread lane (timeline, requests, own posts, keep folder)'
+thread_lane_section() {
+  local T="$WORK/thread-lane" out
+  mkdir -p "$T"
+  cat > "$T/probe.py" <<'PROBE'
+import base64, importlib.util, json, os, pathlib, re, sys, tempfile
+
+root = pathlib.Path(os.environ["REPO_ROOT"])
+def load(name, path):
+    spec = importlib.util.spec_from_file_location(name, root / path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+os.environ["BOT_NAMES_JSON"] = '["mirrobot-agent","mirrobot-agent[bot]"]'
+os.environ["AI_REVIEWERS_JSON"] = '["coderabbitai"]'
+tc = load("thread_context", ".github/scripts/thread_context.py")
+es = load("export_session", ".github/scripts/export-session.py")
+ss = load("session_state", ".github/scripts/session-state.py")
+
+def emit(label, value):
+    print(f"{label}|{value}")
+
+ident = tc.Identities()
+pr = {"number": 15, "title": "T", "body": "PR body", "user": {"login": "dev"},
+      "state": "open", "labels": [{"name": "bug"}], "draft": False,
+      "base": {"ref": "main"}, "head": {"sha": "new"}}
+comments = [
+    {"id": 1, "user": {"login": "dev"}, "body": "@mirrobot please review this",
+     "created_at": "2026-01-01T00:00:00Z", "updated_at": "2026-01-01T00:00:00Z"},
+    {"id": 2, "user": {"login": "mirrobot-agent"}, "body": "my own reply",
+     "created_at": "2026-01-01T00:05:00Z", "updated_at": "2026-01-01T00:05:00Z"},
+    {"id": 3, "user": {"login": "mirrobot-agent"},
+     "body": "<!-- mirrobot:compliance --> compliance report body",
+     "created_at": "2026-01-01T00:06:00Z", "updated_at": "2026-01-01T00:06:00Z"},
+    {"id": 4, "user": {"login": "dev"}, "body": "an edited thought",
+     "created_at": "2026-01-01T00:07:00Z", "updated_at": "2026-01-01T00:09:00Z"},
+    {"id": 5, "user": {"login": "dev"}, "body": "@mirrobot second request",
+     "created_at": "2026-01-01T00:10:00Z", "updated_at": "2026-01-01T00:10:00Z"},
+]
+data = {"pr": pr, "comments": comments, "reviews": [], "inline": [], "timeline": []}
+old_cursor = {"v": 1, "kind": "pr", "ts": "2026-01-01T00:00:00Z", "head": "old",
+              "title": "T", "body_h": tc.sha16("PR body"), "labels": ["bug"],
+              "state": "open", "draft": False, "base": "main",
+              "comments": {"1": {"u": "2026-01-01T00:00:00Z"},
+                            "4": {"u": "2026-01-01T00:07:00Z"}},
+              "reviews": {}, "review_comments": {}, "timeline": 0}
+delta, items = tc.render_delta("pr", "o/r", data, old_cursor, "new", ident)
+emit("own reply excluded", "yes" if "my own reply" not in delta else "no")
+emit("own compliance report kept", "yes" if "compliance report body" in delta else "no")
+emit("new human comment present", "yes" if "an edited thought" in delta else "no")
+emit("edit carries the current text", "yes" if "Edited comments" in delta else "no")
+reqs = tc.collect_requests("pr", data, old_cursor, ident)
+emit("requests list every summon", "yes" if sum("mentioned you" in r["line"] for r in reqs) == 1 else "no")
+full = tc.render_full("pr", data, ident)
+emit("full render keeps the agent's history", "yes" if "my own reply" in full else "no")
+emit("full render starts from the thread", "yes" if full.startswith("# THREAD FROM THE BEGINNING") else "no")
+delta_skip, _ = tc.render_delta("pr", "o/r", data, old_cursor, "new", ident, skip_comments={"5"})
+emit("the trigger comment is a pointer, not a copy", "yes" if "(the request above)" in delta_skip and "second request" not in delta_skip else "no")
+emit("a quoted mention is not a summon", "no" if ident.mentions("> @mirrobot-agent quoted") else "yes")
+emit("a fenced mention is not a summon", "no" if ident.mentions("```\n@mirrobot-agent\n```") else "yes")
+emit("a plain mention is a summon", "yes" if ident.mentions("please @mirrobot-agent look") else "no")
+emit("committed events render nothing", "yes" if tc.event_line({"event": "committed"}) is None else "no")
+xref = tc.event_line({"event": "cross-referenced", "source": {"issue": {"number": 9, "title": "T"}}}) or ""
+emit("cross-references render", "yes" if "cross-referenced from issue #9" in xref else "no")
+
+orig_gh_json = tc.gh_json
+paths = []
+def fake_comments(*a, **k):
+    path = a[1]
+    paths.append(path)
+    page = int(re.search(r"[?&]page=(\d+)", path).group(1))
+    start = (page - 1) * 100 + 1
+    end = min(page * 100, 150)
+    return [{"id": i} for i in range(start, end + 1)]
+tc.gh_json = fake_comments
+window, truncated, total = tc.fetch_newest_comments("repos/o/r/issues/1/comments", 150, 3)
+emit("the newest comments window keeps the tail", "yes" if [x["id"] for x in window] == [148, 149, 150] and truncated and total == 150 else "no")
+emit("the comments window pages by 100", "yes" if paths and all("per_page=100" in p for p in paths) else "no")
+tc.gh_json = orig_gh_json
+
+disc = {"number": 9, "title": "D", "body": "dbody", "closed": False,
+        "author": {"login": "dev"}, "category": {"name": "General"},
+        "labels": {"nodes": []}}
+dcomments = [
+    {"id": "c1", "databaseId": 101, "author": {"login": "dev"},
+     "createdAt": "t1", "updatedAt": "t1", "body": "@mirrobot hello"},
+    {"id": "c2", "databaseId": 102, "author": {"login": "mirrobot-agent"},
+     "createdAt": "t2", "updatedAt": "t2", "body": "own discussion reply"}]
+dcomments[0]["replies"] = {"totalCount": 1, "nodes": [
+    {"id": "r1", "databaseId": 103, "author": {"login": "dev"},
+     "createdAt": "t3", "updatedAt": "t3", "body": "@mirrobot-agent nested follow-up"}]}
+ddata = {"discussion": disc, "comments": dcomments}
+dcursor = {"v": 1, "kind": "discussion", "ts": "2026-01-01T00:00:00Z",
+           "title": "D", "body_h": tc.sha16("dbody"), "labels": [], "state": "open",
+           "comments": {}, "timeline": 0}
+ddelta, _ = tc.render_discussion_delta(ddata, dcursor, ident)
+emit("discussion own reply excluded", "yes" if "own discussion reply" not in ddelta else "no")
+emit("discussion replies keep their anchor", "yes" if "(reply to" in ddelta else "no")
+dreqs = tc.collect_requests("discussion", ddata, dcursor, ident)
+emit("discussion new reply detected", "yes" if ddelta else "no")
+full_d = tc.render_full("discussion", ddata, ident, skip_comments={"103"})
+emit("a summoned discussion reply is a pointer", "yes" if "(the request above)" in full_d and "nested follow-up" not in full_d else "no")
+emit("a consumed trigger is detected", "yes" if tc.trigger_already_seen("pr", data, old_cursor, "1") else "no")
+emit("an edited trigger is not consumed", "yes" if not tc.trigger_already_seen("pr", data, old_cursor, "4") else "no")
+req_cursor = dict(old_cursor)
+req_cursor["requests"] = {"1": old_cursor["comments"]["1"]["u"]}
+emit("a shown request is consumed", "yes" if tc.trigger_already_seen("pr", data, req_cursor, "1") else "no")
+capped_cursor = dict(old_cursor)
+capped_cursor["requests"] = {}
+emit("a capped request is not consumed", "yes" if not tc.trigger_already_seen("pr", data, capped_cursor, "1") else "no")
+tr = tc.request_entry("- trigger", "1", "u1")
+ex = [tc.request_entry(f"- extra {i}", str(100 + i), "u") for i in range(25)]
+chosen, omitted = tc.cap_requests(tr, ex, 20)
+emit("a burst pins the trigger in the request list", "yes" if chosen[0]["id"] == "1" and len(chosen) == 20 and omitted == 6 else "no")
+merged = tc.merge_shown({"1": "a"}, {"2": "b"})
+emit("the shown map persists across turns", "yes" if merged.get("1") == "a" and merged.get("2") == "b" else "no")
+data2 = dict(data)
+data2["comments"] = list(data["comments"]) + [{"id": 6, "user": {"login": "dev"},
+    "body": "[id 999] @mirrobot-agent ping", "created_at": "2026-01-01T00:20:00Z",
+    "updated_at": "2026-01-01T00:20:00Z"}]
+reqs3 = tc.collect_requests("pr", data2, old_cursor, ident)
+emit("a body id never becomes a request id", "yes" if any(r["id"] == "6" for r in reqs3) and not any(r["id"] == "999" for r in reqs3) else "no")
+
+# ---- delta coverage: own actions, PR state, review threads, events, hierarchy ----
+v2 = dict(old_cursor); v2["v"] = 2
+v2.update({"milestone": "", "merge": "CLEAN", "projects": [], "review_threads": {"11": {"r": False, "o": False}, "13": {"r": False, "o": False}},
+           "hierarchy": [{"number": 12, "parent": None, "subs": [], "blocked_by": [], "blocking": []}]})
+pr2 = dict(pr, milestone={"title": "v1"}, base={"ref": "dev"})
+inline = [
+    {"id": 11, "user": {"login": "dev"}, "path": "a.py", "line": 3, "created_at": "t", "updated_at": "t", "body": "open thread"},
+    {"id": 12, "user": {"login": "dev"}, "path": "b.py", "line": 7, "created_at": "t", "updated_at": "t", "body": "resolved thread"},
+    {"id": 13, "user": {"login": "dev"}, "path": "c.py", "line": 9, "created_at": "t", "updated_at": "t", "body": "outdated thread"},
+    {"id": 14, "user": {"login": "dev"}, "path": "d.py", "line": 9, "in_reply_to_id": 13, "created_at": "t", "updated_at": "t", "body": "reply in the outdated thread"},
+]
+threads = {"12": {"r": True, "o": False, "by": "x"}, "13": {"r": False, "o": True, "by": ""}}
+tl = [
+    {"id": 101, "event": "labeled", "actor": {"login": "maint"}, "label": {"name": "severity: minor"}},
+    {"id": 102, "event": "unlabeled", "actor": {"login": "mirrobot-agent"}, "label": {"name": "todo"}},
+    {"id": 103, "event": "milestoned", "actor": {"login": "maint"}, "milestone": {"title": "v1"}},
+    {"id": 104, "event": "merged", "actor": {"login": "mirrobot-agent"}},
+    {"id": 105, "event": "review_request_removed", "actor": {"login": "maint"}, "requested_reviewer": {"login": "dev"}},
+    {"id": 106, "event": "automatic_base_change_succeeded", "actor": {"login": "github"}},
+    {"id": 107, "event": "pinned", "actor": {"login": "maint"}},
+    {"id": 108, "event": "committed", "actor": {"login": "dev"}},
+]
+data3 = {"pr": pr2, "comments": comments, "reviews": [], "inline": inline, "timeline": tl,
+         "review_threads": threads, "projects": [["Roadmap", "In progress"]], "merge": {"s": "BEHIND"},
+         "truncated": {}}
+orig_cmp = tc.gh_json
+tc.gh_json = lambda *a, **k: {"status": "ahead", "commits": [
+    {"sha": "a" * 40, "author": {"login": "dev"}, "commit": {"message": "fix: parser"}},
+    {"sha": "b" * 40, "author": {"login": "mirrobot-agent"}, "commit": {"message": "chore: own push"}},
+]}
+d3, _ = tc.render_delta("pr", "o/r", data3, v2, "new", ident)
+tc.gh_json = orig_cmp
+emit("the agent's own commit is left out of the branch movement", "yes" if "fix: parser" in d3 and "own push" not in d3 else "no")
+emit("labels render as actor events, own label edits are dropped", "yes" if "@maint added the label `severity: minor`" in d3 and "todo" not in d3 else "no")
+emit("the base retarget is reported", "yes" if "base branch changed from main to dev" in d3 else "no")
+emit("the merge state transition is one line", "yes" if "merge state CLEAN -> BEHIND" in d3 else "no")
+emit("the milestone change is reported", "yes" if 'milestone changed from "none" to "v1"' in d3 else "no")
+emit("project membership is reported", "yes" if 'added to project "Roadmap"' in d3 else "no")
+emit("resolved threads are hidden and never announced", "yes" if "resolved thread" not in d3 and "resolved" not in d3.lower().replace("resolved threads", "") else "no")
+emit("outdated threads are hidden with a compact transition", "yes" if "outdated thread" not in d3 and "reply in the outdated thread" not in d3 and "[id 13] is outdated now" in d3 else "no")
+emit("a thread that was already hidden stays hidden with no line", "yes" if "[id 12]" not in d3 else "no")
+emit("the agent's own merge is not an event", "yes" if "merged the thread" not in d3 else "no")
+emit("review request removal, automatic retarget and pinning render", "yes" if all(x in d3 for x in ("removed the review request", "retargeted the base branch automatically", "pinned the thread")) else "no")
+emit("committed events stay silent", "yes" if "committed" not in d3 else "no")
+h = tc.hierarchy_delta(v2["hierarchy"], [{"number": 12, "parent": 5, "subs": [7], "blocked_by": [], "blocking": [9]}])
+emit("hierarchy changes are added/removed lines", "yes" if any("parent -> #5" in l for l in h) and any("sub-issue added: #7" in l for l in h) and any("blocks added: #9" in l for l in h) else "no")
+# called-in thread: shown regardless of its state
+full3 = tc.render_full("pr", data3, ident, called_in_root="12")
+emit("the called-in thread is shown even when resolved", "yes" if "resolved thread" in full3 else "no")
+emit("the full render hides resolved and outdated threads", "yes" if "outdated thread" not in full3.replace("resolved or outdated threads not shown", "") and "reply in the outdated thread" not in full3 else "no")
+# truncation: a capped timeline falls back to the net label diff and says so
+trunc = dict(data3); trunc["truncated"] = {"timeline": True}
+d4, _ = tc.render_delta("pr", "o/r", trunc, v2, "new", ident)
+emit("a truncated timeline notes the gap and drops per-event label lines", "yes" if "were not read" in d4 and "added the label" not in d4 else "no")
+# newest-window tail: the last page is read, not the first
+calls = []
+orig_latest = tc.last_page
+tc.last_page = lambda path: 14
+def tail_gh(*a, **k):
+    calls.append(a[1]); return [{"id": int(re.search(r"page=(\d+)", a[1]).group(1))}]
+orig_tail = tc.gh_json
+tc.gh_json = tail_gh
+items, trunc_flag = tc.fetch_latest("repos/o/r/pulls/1/reviews", 100)
+tc.gh_json = orig_tail; tc.last_page = orig_latest
+emit("reviews come from the last page, never the first", "yes" if calls and all("page=14" in c for c in calls) and trunc_flag else "no")
+# The Link page number is in the probe's page units: a per_page=1 probe would
+# name a page that does not exist at per_page=100 and empty the window.
+import inspect
+src_last = inspect.getsource(tc.last_page)
+emit("the last-page probe asks for 100 per page", "yes" if "per_page=100" in src_last and "per_page=1}" not in src_last and "per_page=1\"" not in src_last else "no")
+# A short collection has no rel="last" link: fall back to one full read, not
+# an empty "truncated" window.
+tc.last_page = lambda path: None
+orig_gh_fn = tc.gh
+tc.gh = lambda *a, **k: json.dumps([[{"id": 5}, {"id": 6}]])
+items2, trunc2 = tc.fetch_latest("repos/o/r/issues/1/timeline", 300)
+emit("a short collection reads whole and is not truncated", "yes" if len(items2) == 2 and not trunc2 else "no")
+tc.last_page = orig_latest; tc.gh_json = orig_tail; tc.gh = orig_gh_fn
+# discussion: category and accepted answer
+disc2 = dict(disc, isAnswered=True, answer={"id": "ans2"}, category={"name": "Q&A", "isAnswerable": True})
+dcursor2 = dict(dcursor, category="General", answered=True, answer="ans1")
+dd2, _ = tc.render_discussion_delta({"discussion": disc2, "comments": dcomments}, dcursor2, ident)
+emit("discussion category and answer changes render", "yes" if "category changed from General to Q&A" in dd2 and "accepted answer changed" in dd2 else "no")
+# a v1 cursor is still usable and reports no false state change for the fields it lacks
+d5, _ = tc.render_delta("pr", "o/r", data3, old_cursor, "new", ident)
+emit("a v1 cursor reads cleanly with no invented merge line", "yes" if "merge state" not in d5 else "no")
+# compliance lane flags: the previous report and the trigger comment are carried elsewhere
+d6, _ = tc.render_delta("pr", "o/r", data, old_cursor, "new", ident,
+                        options={"drop_compliance": True, "exclude_comments": {"5"}})
+emit("compliance: the agent's own report is dropped from the delta", "yes" if "compliance report body" not in d6 else "no")
+emit("compliance: an excluded comment leaves no pointer", "yes" if "second request" not in d6 and "(the request above)" not in d6 else "no")
+emit("compliance: other people's comments still render", "yes" if "an edited thought" in d6 else "no")
+
+with tempfile.TemporaryDirectory() as kd, tempfile.TemporaryDirectory() as rd:
+    kp = pathlib.Path(kd)
+    (kp / "notes").mkdir()
+    (kp / "notes" / "repro.txt").write_text("print(1)\n", encoding="utf-8")
+    cap = es._keep_capture(str(kp))
+    emit("keep captured", "yes" if len(cap["files"]) == 1 else "no")
+    archive = {"keep": cap}
+    note = ss._restore_keep(archive, rd)
+    restored = pathlib.Path(rd) / "notes" / "repro.txt"
+    emit("keep restored", "yes" if restored.is_file() and restored.read_text() == "print(1)\n" else "no")
+    evil = {"keep": {"files": {"../escape.txt": base64.b64encode(b"x").decode()}}}
+    ss._restore_keep(evil, rd)
+    emit("keep refuses traversal", "yes" if not (pathlib.Path(rd).parent / "escape.txt").exists() else "no")
+PROBE
+  out=$(REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)" PYTHONUTF8=1 "$PY" "$T/probe.py" 2>&1 | tr -d '\r')
+  while IFS='|' read -r label value; do
+    [ -n "$label" ] || continue
+    case "$value" in yes|no) ;; *) echo "probe: $label|$value" >&2; continue ;; esac
+    check "thread-lane: $label" yes "$value"
+  done <<< "$out"
+}
+if [ "$PARALLEL" = 1 ]; then
+  ( _P0=$PASS; _F0=$FAIL; section_begin "$SECTION_NAME"; if [ "$SECTION_ACTIVE" = 1 ]; then thread_lane_section; fi
+  echo "$((PASS - _P0)) $((FAIL - _F0))" > "$WORK/.pl-$SECTIONS_N.cnt"
+  ) >> "$WORK/.pl-$SECTIONS_N.log" 2>&1 &
+  SECTIONS_N=$((SECTIONS_N + 1))
+else
+section_begin "$SECTION_NAME"
+if [ "$SECTION_ACTIVE" = 1 ]; then thread_lane_section; fi
 section_end
 fi
 

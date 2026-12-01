@@ -28,9 +28,12 @@
 #
 # Auto-load surface (what opencode ingests at startup / directory entry):
 #   AGENTS.md, CLAUDE.md (any depth), .claude/, .opencode/,
-#   opencode.json, opencode.jsonc (ROOT ONLY — project configs merge
-#   additively over the global config and can re-allow denied permissions,
-#   define MCP servers, or pull remote instruction URLs).
+#   opencode.json, opencode.jsonc, magic-context.jsonc (ROOT ONLY — project
+#   configs merge additively over the global config and can re-allow denied
+#   permissions, define MCP servers, or pull remote instruction URLs; the
+#   Magic Context project config can override the audit's own store config).
+#   .cortexkit/ (root) — Magic Context's project config directory; it merges
+#   over the user config (a PR could relax or redirect the agent's own store).
 #   .agents/ (root) — opencode skill discovery scans .agents/skills/**/SKILL.md
 #   as an external source (source-verified: EXTERNAL_DIRS = [".claude",
 #   ".agents"] in packages/opencode/src/skill/skill.ts @ 7daea69, v2 docs).
@@ -356,7 +359,7 @@ done < <(find . -name .git -prune -o \( -type f -o -type l \) \
 while IFS= read -r -d '' f; do
   keep_if_identical "$f"
 done < <(find . -maxdepth 1 -name .git -prune -o \( -type f -o -type l \) \
-  \( -name opencode.json -o -name opencode.jsonc \) -print0)
+  \( -name opencode.json -o -name opencode.jsonc -o -name magic-context.jsonc \) -print0)
 
 # --- Auto-load directories: per-file comparison ------------------------------
 # Files inside .claude/, .agents/, .opencode/, and the Tier-2 harness dirs
@@ -371,7 +374,7 @@ done < <(find . -maxdepth 1 -name .git -prune -o \( -type f -o -type l \) \
 # cwd to the worktree root — nested copies beyond root are not scanned by
 # the harness itself, but the uniform root-dir treatment covers the loaded
 # case); .claude/.opencode are root-only for the same reason.
-for d in ./.claude ./.agents ./.opencode ./.cursor ./.windsurf ./.devin ./.clinerules; do
+for d in ./.claude ./.agents ./.opencode ./.cortexkit ./.cursor ./.windsurf ./.devin ./.clinerules; do
   { [ -e "$d" ] || [ -L "$d" ]; } || continue
   if [ -L "$d" ]; then
     note_removal "$d" "symlinked auto-load directory (policy: always removed)"
@@ -382,7 +385,7 @@ for d in ./.claude ./.agents ./.opencode ./.cursor ./.windsurf ./.devin ./.cline
     done < <(find "$d" \( -type f -o -type l \) -print0)
   fi
 done
-find ./.claude ./.agents ./.opencode ./.cursor ./.windsurf ./.devin ./.clinerules -type d -empty -delete 2>/dev/null || true
+find ./.claude ./.agents ./.opencode ./.cortexkit ./.cursor ./.windsurf ./.devin ./.clinerules -type d -empty -delete 2>/dev/null || true
 
 # --- Workflow scratch space: always wiped -----------------------------------
 if [ -e .mirrobot_files ]; then
@@ -428,7 +431,7 @@ rm -f "$TAINT_FILE"
 # system itself; the rest is every surface opencode or another harness
 # auto-loads from the worktree, scoped exactly like the removal pass above
 # (instruction files at any depth, config files and directories root-only).
-PROTECTED=(.github .claude .agents .opencode .cursor .windsurf .devin .clinerules opencode.json opencode.jsonc)
+PROTECTED=(.github .claude .agents .opencode .cortexkit .cursor .windsurf .devin .clinerules opencode.json opencode.jsonc magic-context.jsonc)
 for f in AGENTS.md CLAUDE.md GEMINI.md CLAUDE.local.md .cursorrules .windsurfrules .clinerules; do
   PROTECTED+=(":(glob)**/$f")
 done

@@ -285,6 +285,15 @@ BYPASS = [
     "node -p \"process['env'].GH_TOKEN\"",
 ]
 
+# The file tools (edit, write) get the turn's protected paths. The keep
+# folder is the agent's own scratch space and must stay writable; the
+# standing orders and the context backup are the workflow's files.
+FILE_TOOL_EXPECT = {
+    "/tmp/mirrobot-keep/notes.md": "allow",
+    "/tmp/mirrobot/standing-orders.md": "deny",
+    "/tmp/mirrobot-context/prompt.md": "deny",
+}
+
 
 def verdict(cmd, rules):
     """Return the verdict of the last rule in `rules` whose pattern matches `cmd`."""
@@ -316,7 +325,17 @@ def main(argv=None):
         print(f"  ALLOWED  {c!r}")
     print(f"deliberate compounds still allowed (by design): {sum(1 for c in BYPASS if verdict(c, rules) == 'allow')} of {len(BYPASS)}")
     print(f"skill catch-all open: {'yes' if skill_open else 'NO'}")
-    failed = bool(bad_legit or bad_deny or not skill_open)
+    bad_files = []
+    for tool in ("edit", "write"):
+        file_rules = list(permission.get(tool, {}).items())
+        for path, want in FILE_TOOL_EXPECT.items():
+            got = verdict(path, file_rules)
+            if got != want:
+                bad_files.append((tool, path, want, got))
+    for tool, path, want, got in bad_files:
+        print(f"  {tool.upper()} {path}: {got}, want {want}")
+    failed = bool(bad_legit or bad_deny or not skill_open or bad_files)
+    print(f"file-tool verdicts: {len(FILE_TOOL_EXPECT) * 2} checked, wrong: {len(bad_files)}")
     print("permission-check: FAIL" if failed else "permission-check: ok")
     return 1 if failed else 0
 
