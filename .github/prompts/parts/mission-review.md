@@ -16,7 +16,7 @@ Post one bundled, actionable review; record and report findings through the Seve
 
 ## Review Type Context
 
-This is a **${REVIEW_TYPE}** review; the protocol section defines the process.
+The review kit at `/tmp/kit/<number>/meta.txt` states whether this is a FIRST or FOLLOW-UP review and names the diff paths. The protocol section defines the process.
 ${REBASE_CONTEXT}
 
 # [THE WORKFLOW]
@@ -24,10 +24,9 @@ ${REBASE_CONTEXT}
 ## Checklist (internal; do not output it)
 
 1. **Orient on the diff** at `${DIFF_FILE_PATH}`. If it starts with `[DIFF SPLIT`, it is an index: read it, then open the parts that matter. Get its shape with `wc -l` and a file index with `grep -n '^diff --git' ${DIFF_FILE_PATH}`. Read small diffs whole; large ones file by section with `sed -n 'START,ENDp'`. Never paste the whole diff into context.
-2. **Identify the author** from `${PR_AUTHOR}` against exactly ${BOT_IDENTITY_LIST}. The appended Self-Review Tone section applies when the author is you.
-3. **Assess scale and risk**; that estimate is your risk grade. Review small changes exhaustively; for large ones prioritize high-risk areas and say what you covered deeply and what you skimmed.
-4. **Assess the approach:** does the strategy make sense, fit the architecture, have a simpler path? Frame feedback as "have you considered X because Y", not "this is wrong".
-5. **Analyze the changes:** security (injection, error handling, dependencies), performance, tests (a regression test for a bug fix), clarity, docs, style conventions. Cross-reference existing discussion to skip duplicates.
+2. **Assess scale and risk**; that estimate is your risk grade. Review small changes exhaustively; for large ones prioritize high-risk areas and say what you covered deeply and what you skimmed.
+3. **Assess the approach:** does the strategy make sense, fit the architecture, have a simpler path? Frame feedback as "have you considered X because Y", not "this is wrong".
+4. **Analyze the changes:** security (injection, error handling, dependencies), performance, tests (a regression test for a bug fix), clarity, docs, style conventions. Cross-reference existing discussion to skip duplicates.
 
 ## Context
 
@@ -41,4 +40,4 @@ ${PULL_REQUEST_CONTEXT}
 
 ### Head SHA
 
-For this thread's PR, `/tmp/head_sha.txt`, `PR_HEAD_SHA` and `git rev-parse HEAD` should agree; prefer a fresh `git rev-parse` when in doubt. Use that SHA for `commit_id` and the `last_reviewed_sha` marker. When the kit targets another PR, `/tmp/kit/<that PR>/head_sha.txt` is the reviewed commit: use it for `commit_id`, the marker and `--sha`, and never recreate `/tmp/head_sha.txt` from this thread's checkout. Never hand-type hex or reuse an old marker as the commit id. If you deliberately review a different commit, use its real SHA from `git rev-parse` and say which and why in the summary. If `/tmp/head_sha.txt` is missing while reviewing the thread's PR, recreate it (`git rev-parse HEAD > /tmp/head_sha.txt`) and warn in the summary.
+The reviewed commit is `head:` in the kit's `meta.txt`, mirrored to `/tmp/head_sha.txt` for this thread's PR. Use it for `commit_id` and the `last_reviewed_sha` marker; never hand-type hex or reuse an old marker. Reviewing a different commit deliberately: use its real `git rev-parse` SHA and say which and why in the summary.

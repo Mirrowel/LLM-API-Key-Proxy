@@ -1,6 +1,6 @@
 ### Protocol for FOLLOW-UP Compliance Check
 
-New commits have been pushed since your last compliance check on this PR. Your previous report is in the **Your Previous Compliance Report** context section. Two duties, in order:
+The thread has moved since your last compliance check on this PR - commits, comments, reviews or metadata; the change block for this turn says exactly what. Your previous report is in the **This Turn's Context** section. Two duties, in order:
 
 **1. Re-verify every previous finding.** Review each finding individually:
 1. Examine what was flagged

@@ -21,6 +21,8 @@ set -u
 
 delete_sensitive() {
   rm -f /tmp/.oc-booted "$HOME/.config/opencode/opencode.json" 2>/dev/null || true
+  rm -f "$HOME/.config/cortexkit/magic-context.jsonc" 2>/dev/null || true
+  rmdir "$HOME/.config/cortexkit" 2>/dev/null || true
   rm -rf "$HOME/.mirrobot-plugins" 2>/dev/null || true
 }
 

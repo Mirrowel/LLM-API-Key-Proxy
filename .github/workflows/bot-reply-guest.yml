@@ -340,7 +340,7 @@ jobs:
             { echo "resolved_author=${trig_author}"; echo "resolved_assoc=${trig_assoc}"; } >> "$GITHUB_OUTPUT"
             echo "REACTION_SUBJECT_NODE=${trig_node}" >> "$GITHUB_ENV"
             echo "DISCUSSION_NODE_ID=$(printf '%s' "$disc_json" | jq -r '.id')" >> "$GITHUB_ENV"
-            echo "DISCUSSION_TITLE=$(printf '%s' "$disc_json" | jq -r '.title')" >> "$GITHUB_ENV"
+
             echo "THREAD_IDENTITY=Discussion #$(printf '%s' "$disc_json" | jq -r '.number') \"$(printf '%s' "$disc_json" | jq -r '.title' | tr -d '\r\n')\" by @$(printf '%s' "$disc_json" | jq -r '.author.login // "?"') in ${TARGET_REPO}.$( [ "$trig_is_comment" = 1 ] && printf ' You were called from one of its comment threads.' )" >> "$GITHUB_ENV"
             RCB_DELIM="RESOLVED_BODY_EOF_$(openssl rand -hex 8)"
             { printf 'RESOLVED_COMMENT_BODY<<%s\n' "$RCB_DELIM"; printf '%s\n' "$trig_body"; printf '%s\n' "$RCB_DELIM"; } >> "$GITHUB_ENV"
@@ -402,7 +402,10 @@ jobs:
             trigger_author="$author"
             trigger_message="$body"
             echo "REVIEW_COMMENT_ID=${COMMENT_ID_INPUT}" >> "$GITHUB_ENV"
-            echo "REVIEW_COMMENT_WHERE=$(printf '%s' "$rc_json" | jq -r '"\(.path // "?"):\(.line // .original_line // "?")"')" >> "$GITHUB_ENV"
+            # The path is foreign, attacker-controlled content: never let a
+            # newline reach GITHUB_ENV.
+            rc_where=$(printf '%s' "$rc_json" | jq -r '"\(.path // "?"):\(.line // .original_line // "?")"' | tr -d '\r\n' | cut -c1-200)
+            echo "REVIEW_COMMENT_WHERE=${rc_where}" >> "$GITHUB_ENV"
           elif [ -n "${COMMENT_ID_INPUT:-}" ]; then
             comment_json=$(gh api "/repos/${TARGET_REPO}/issues/comments/${COMMENT_ID_INPUT}" 2>/dev/null) || {
               echo "::notice::Foreign comment ${COMMENT_ID_INPUT} not readable."; echo "should_proceed=false" >> "$GITHUB_OUTPUT"; exit 0; }
@@ -611,6 +614,7 @@ jobs:
           private-content-packs: ${{ secrets.CONTENT_PACKS_PRIVATE }}
           openshare-config-json: ${{ secrets.OPENSHARE_CONFIG_JSON }}
           openshare-bundle-url: ${{ vars.OPENSHARE_BUNDLE_URL || '' }}
+          magic-context-config-json: ${{ secrets.MAGIC_CONTEXT_CONFIG_JSON }}
 
       - name: Add reaction to comment (lifecycle start)
         if: steps.validate.outputs.should_proceed == 'true' && steps.fast_eyes.outputs.posted != 'true'
@@ -653,6 +657,8 @@ jobs:
           cp .github/scripts/share-filter.sh /tmp/share-filter.sh
           cp .github/scripts/live-share-announce.sh /tmp/live-share-announce.sh
           cp .github/scripts/export-session.py /tmp/export-session.py
+          cp .github/scripts/prune-state-artifacts.sh /tmp/prune-state-artifacts.sh
+          cp mrb3.py /tmp/mrb3.py
           cp .github/scripts/split-diff.sh /tmp/split-diff.sh
           cp .github/scripts/minimized-nodes.sh /tmp/minimized-nodes.sh
           cp .github/scripts/bot-config.sh /tmp/bot-config.sh
@@ -680,7 +686,7 @@ jobs:
           printf 'TRUST_CONTEXT_WARNING=\n' >> "$GITHUB_ENV"
 
           mkdir -p /tmp/instructions
-          GVARS='$TRIGGER_MESSAGE $THREAD_CONTEXT $NEW_COMMENT_BODY $NEW_COMMENT_AUTHOR $GUEST_SUMMONER_LINE $SCRUB_REMOVALS_SUMMARY $TARGET_REPO $THREAD_NUMBER $BOT_IDENTITY_LIST $BOT_IDENTITY_PRIMARY $DISCUSSION_NODE_ID $DISCUSSION_REPLY_TO_NODE $LAST_REVIEWED_SHA $PR_HEAD_SHA $PREVIOUS_BOT_REVIEWS $AGENT_REVIEW_HISTORY $REVIEW_KIT_SUMMARY $THREAD_IDENTITY'
+          GVARS='$TRIGGER_MESSAGE $THREAD_CONTEXT $NEW_COMMENT_BODY $NEW_COMMENT_AUTHOR $GUEST_SUMMONER_LINE $SCRUB_REMOVALS_SUMMARY $TARGET_REPO $THREAD_NUMBER $BOT_IDENTITY_LIST $BOT_IDENTITY_PRIMARY $DISCUSSION_NODE_ID $DISCUSSION_REPLY_TO_NODE $LAST_REVIEWED_SHA $PR_HEAD_SHA $PREVIOUS_BOT_REVIEWS $AGENT_REVIEW_HISTORY $REVIEW_KIT_SUMMARY $THREAD_IDENTITY $REQUESTER_CONTEXT'
           printf 'GVARS=%s\n' "$GVARS" >> "$GITHUB_ENV"
 
       # ======================================================================
@@ -954,6 +960,18 @@ jobs:
             SKILLS_ENVSUBST="$GVARS" SKILL_INSTALL_SKIP="$SKILL_SKIP" bash /tmp/assemble-prompt.sh bot-reply-guest | envsubst "$GVARS"; } | opencode run - 2>&1 | bash /tmp/share-filter.sh
           kill "$ANNOUNCER" 2>/dev/null || true
 
+      # Clear large prompt context (env hygiene): the data is in the prompt
+      # stream now, and every later step would print it in its env block.
+      - name: Clear large prompt context from the environment
+        if: always()
+        run: |
+          for v in THREAD_CONTEXT PREVIOUS_BOT_REVIEWS AGENT_REVIEW_HISTORY \
+                   PULL_REQUEST_CONTEXT ISSUE_CONTEXT PR_BODY PR_TITLE \
+                   NEW_COMMENT_BODY REVIEW_KIT_SUMMARY REBASE_CONTEXT \
+                   GUEST_SUMMONER_LINE; do
+            printf '%s=\n' "$v" >> "$GITHUB_ENV"
+          done
+
       - name: Post-run cleanup and usage stats
         if: always()
         run: |
@@ -971,31 +989,71 @@ jobs:
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
 
-      - name: Passive session export (encrypted artifact)
-        # OpenShare offline track: always runs, live sharing or not (live
-        # sharing is optional; the passive artifact is not). Best-effort:
-        # never fails the run - a visible warning is the failure signal.
+      - name: Passive session export (encrypted archive)
+        id: export
+        # The passive archive is always produced; live sharing stays optional.
         if: always() && vars.OPENSHARE_PASSIVE != 'false'
         continue-on-error: true
         env:
           SESSION_ARTIFACT_PUBKEY: ${{ secrets.SESSION_ARTIFACT_PUBKEY }}
+          SESSION_STATE_KEY: ${{ secrets.SESSION_STATE_KEY }}
           OPENSHARE_URL_FILE: ${{ runner.temp }}/openshare-urls.txt
           OPENSHARE_BUNDLE_URL: ${{ vars.OPENSHARE_BUNDLE_URL || '' }}
           OPENSHARE_CONFIG: ${{ secrets.OPENSHARE_CONFIG_JSON }}
+          OPENSHARE_SNAPSHOT: ${{ vars.OPENSHARE_SNAPSHOT || 'auto' }}
+          MIRROBOT_LANE: guest
         run: |
           set -eu
-          python3 /tmp/export-session.py --out-dir "${RUNNER_TEMP:-/tmp}" \
+          ODIR="${RUNNER_TEMP:-/tmp}"
+          MT="${TARGET_REPO}-${THREAD_TYPE:-thread}-${THREAD_NUMBER}"
+          export MIRROBOT_THREAD="$MT"
+          python3 /tmp/export-session.py --out-dir "$ODIR" \
             --run-id "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" \
             --url-file "${OPENSHARE_URL_FILE:-}"
+          FAMILY=$(sed -n 's/^FAMILY=//p' "$ODIR/artifact-names.txt" 2>/dev/null || true)
+          SNAP=$(sed -n 's/^SNAPSHOT=//p' "$ODIR/artifact-names.txt" 2>/dev/null || true)
+          ENVELOPE=$(sed -n 's/^STATE_ENVELOPE=//p' "$ODIR/artifact-names.txt" 2>/dev/null || true)
+          echo "family_artifact=$FAMILY" >> "$GITHUB_OUTPUT"
+          echo "snapshot_artifact=$SNAP" >> "$GITHUB_OUTPUT"
+          echo "state_envelope=$ENVELOPE" >> "$GITHUB_OUTPUT"
+          echo "state_lane=${MIRROBOT_LANE}" >> "$GITHUB_OUTPUT"
+          echo "state_thread=${MT}" >> "$GITHUB_OUTPUT"
 
-      - name: Upload session artifact
-        if: always() && vars.OPENSHARE_PASSIVE != 'false'
+      - name: Upload session archive
+        id: upload
+        if: always() && vars.OPENSHARE_PASSIVE != 'false' && steps.export.outputs.family_artifact != ''
         continue-on-error: true
         uses: actions/upload-artifact@v7
         with:
-          name: session-${{ github.run_id }}.enc
-          path: ${{ runner.temp }}/session-${{ github.run_id }}.enc
-          retention-days: 90
+          name: ${{ steps.export.outputs.family_artifact }}
+          path: ${{ runner.temp }}/${{ steps.export.outputs.family_artifact }}
+          retention-days: 30
+          if-no-files-found: ignore
+
+      - name: Prune superseded state archives
+        # Only when THIS run's archive landed with a workflow envelope; a
+        # failed upload must never cost the thread its only copy.
+        if: >-
+          always() && vars.OPENSHARE_PASSIVE != 'false'
+          && steps.upload.outcome == 'success' && steps.export.outputs.state_envelope == 'true'
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SESSION_STATE_KEEP_HISTORY: ${{ vars.SESSION_STATE_KEEP_HISTORY }}
+        run: |
+          bash /tmp/prune-state-artifacts.sh --repo "$GITHUB_REPOSITORY" \
+            --lane "${{ steps.export.outputs.state_lane }}" \
+            --thread "${{ steps.export.outputs.state_thread }}" \
+            --keep "${{ steps.export.outputs.family_artifact }}"
+
+      - name: Upload offline snapshot
+        if: always() && vars.OPENSHARE_PASSIVE != 'false' && steps.export.outputs.snapshot_artifact != ''
+        continue-on-error: true
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ steps.export.outputs.snapshot_artifact }}
+          path: ${{ runner.temp }}/${{ steps.export.outputs.snapshot_artifact }}
+          retention-days: 7
           if-no-files-found: ignore
 
       - name: Share link summary

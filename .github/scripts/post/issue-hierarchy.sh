@@ -14,10 +14,11 @@ usage: issue-hierarchy.sh <OWNER/REPO> <issue> [<issue>...]
 EOF
 }
 
-MAXC=20; POS=()
+MAXC=20; POS=(); JSON_OUT=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --max-children) MAXC=${2:?}; shift 2 ;;
+    --json) JSON_OUT=${2:?}; shift 2 ;;
     -h|--help) usage; exit 0 ;;
     -*) die "unknown option: $1" ;;
     *) POS+=("$1"); shift ;;
@@ -78,6 +79,18 @@ trap 'rm -f "$errfile"' EXIT
   if [ -n "$resp" ] && printf '%s' "$resp" | jq -e '.data.repository' >/dev/null 2>&1; then
     out=$(printf '%s' "$resp" | jq -r --argjson n "$MAXC" "$FILTER" 2>"$errfile") || out=""
     [ -z "$out" ] && note "issue-hierarchy: could not render the response: $(tr '\n' ' ' < "$errfile" | cut -c1-300)"
+    if [ -n "$JSON_OUT" ]; then
+      # Machine form for the turn cursor: relation sets per issue, so a
+      # later turn can diff them instead of re-sending the whole block.
+      printf '%s' "$resp" | jq --argjson n "$MAXC" '[.data.repository
+        | to_entries[] | select(.key | test("^i[0-9]+$")) | select(.value != null)
+        | .value as $i | { number: $i.number,
+            parent: ($i.parent.number // null),
+            subs: [($i.subIssues.nodes // [])[].number],
+            blocked_by: [($i.blockedBy.nodes // [])[].number],
+            blocking: [($i.blocking.nodes // [])[].number] }]' \
+          > "$JSON_OUT" 2>/dev/null || printf '[]' > "$JSON_OUT"
+    fi
   fi
   [ -n "$out" ] && printf '%s\n' "$out" || printf '%s\n' "$fallback"
   printf '</issue_hierarchy>\n'

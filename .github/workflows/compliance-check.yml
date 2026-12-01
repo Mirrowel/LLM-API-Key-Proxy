@@ -64,6 +64,10 @@ on:
         description: 'Id of the comment that requested the check (set by agent-router; empty for manual runs)'
         required: false
         type: string
+      request:
+        description: 'Optional exception argument from the contributing session. Multiline via gh workflow run -F request=@file; 65535-character cap. Empty = none.'
+        required: false
+        type: string
 
 jobs:
   compliance-check:
@@ -87,8 +91,8 @@ jobs:
     env:
       # ─── EDITABLE KNOBS ──────────────────────────────────────────────────
       # Everything a fork tunes in THIS file lives in this env block (the
-      # rest is machinery) - especially FILE_GROUPS_JSON below, the
-      # repo-specific compliance watch-list. Full reference:
+      # rest is machinery). The compliance rules are not here anymore:
+      # they live in .github/compliance.toml and its documents. Full reference:
       # docs/configuration.md and docs/workflows/compliance-check.md.
       # -----------------------------------------------------------------------
       # BASIC CONFIGURATION
@@ -151,44 +155,12 @@ jobs:
       ENABLE_REVIEWER_MENTIONS: 'false'
       
       # -----------------------------------------------------------------------
-      # FILE GROUPS CONFIGURATION
+      # COMPLIANCE RULES
       # -----------------------------------------------------------------------
-      # Define file groups that the AI should check for consistency.
-      # Each group has:
-      #   - name: Display name for the group
-      #   - description: What to verify when files in this group change
-      #   - files: List of file patterns (supports globs like docs/**/*.md)
-      #
-      # To add a new group, append to the JSON array below.
-      # The AI will check if changes to one file in a group require updates
-      # to other files in the same group (e.g., code + tests, manifest + lockfile)
-      FILE_GROUPS_JSON: |
-        [
-          {
-            "name": "Agent Platform",
-            "description": "When workflows or actions change, verify referenced scripts, prompts, and artifacts still exist and steps stay consistent with the assembly pipeline (parts, manifests, envsubst variables).",
-            "files": [
-              ".github/workflows/*.yml",
-              ".github/actions/**/*.yml"
-            ]
-          },
-          {
-            "name": "Prompts and Scripts",
-            "description": "When prompt parts or manifests change, verify manifest part references resolve, battery pins stay accurate, and scripts referenced by prompts still exist.",
-            "files": [
-              ".github/prompts/**",
-              ".github/scripts/**"
-            ]
-          },
-          {
-            "name": "Documentation",
-            "description": "Ensure README.md and the docs/ pages reflect changes to workflows, prompts, setup steps, and secrets configuration.",
-            "files": [
-              "README.md",
-              "docs/**/*.md"
-            ]
-          }
-        ]
+      # The audit standard lives in .github/compliance.toml and the markdown
+      # documents it names. They are read from the default branch (never the
+      # PR) and rendered into the system prompt. There is no env knob: edit
+      # the files, not this workflow.
 
     steps:
       # Kill-switch shape validation: job-level if-expressions cannot
@@ -332,26 +304,19 @@ jobs:
           persist-credentials: false  # no credentials in .git/config (public repo: anonymous fetches still work)
 
       # ---------------------------------------------------------------------
-      # FILE GROUPS OVERRIDE: a repo-specific compliance-groups.json placed
-      # next to this workflow (same directory) replaces the inline default
-      # above when present and valid. See compliance-groups.EXAMPLE.json.
-      # Read from the trusted base-branch checkout - never PR content.
-      - name: Resolve file groups (override file wins over inline default)
+      # COMPLIANCE RULES: rendered from the trusted default-branch checkout
+      # before any PR code is checked out. The rendered text goes into the
+      # system prompt; the file stays in /tmp so a PR cannot swap it.
+      - name: Render compliance rules
         if: github.event_name == 'workflow_dispatch'
         run: |
-          OG=".github/workflows/compliance-groups.json"
-          if [ -f "$OG" ]; then
-            if jq -e 'type == "array" and length > 0' "$OG" >/dev/null 2>&1; then
-              D="FGROUPS_$(head -c16 /dev/urandom | od -An -tx1 | tr -d ' \n')"
-              { echo "FILE_GROUPS_JSON<<$D"; cat "$OG"; echo; echo "$D"; } >> "$GITHUB_ENV"
-              echo "file groups: override file ($OG, $(jq 'length' "$OG") group(s))"
-            else
-              echo "::warning::compliance-groups.json is not a non-empty JSON array - using the workflow default instead"
-              echo "file groups: override file INVALID, workflow default in effect"
-            fi
-          else
-            echo "file groups: workflow default (no override file)"
+          python3 .github/scripts/compliance-rules.py check .github/compliance.toml --root .
+          python3 .github/scripts/compliance-rules.py render .github/compliance.toml --root . > /tmp/compliance_rules.txt
+          if [ ! -s /tmp/compliance_rules.txt ]; then
+            echo "::error::compliance rule rendering produced an empty file."
+            exit 1
           fi
+          echo "compliance rules rendered: $(wc -c < /tmp/compliance_rules.txt) bytes"
 
       # Manual-dispatch requester identity (workflow_dispatch carries no
       # author_association): resolve the dispatch actor's real standing via
@@ -404,6 +369,11 @@ jobs:
           private-content-packs: ${{ secrets.CONTENT_PACKS_PRIVATE }}
           openshare-config-json: ${{ secrets.OPENSHARE_CONFIG_JSON }}
           openshare-bundle-url: ${{ vars.OPENSHARE_BUNDLE_URL || '' }}
+          magic-context-config-json: ${{ secrets.MAGIC_CONTEXT_CONFIG_JSON }}
+          # The lane owns a durable system prompt: the assembly step writes
+          # /tmp/mirrobot/standing-orders.md before the run, and opencode
+          # reads it on every request.
+          standing-orders-path: /tmp/mirrobot/standing-orders.md
 
       # ======================================================================
       # PHASE 2: GATHER PR CONTEXT
@@ -497,27 +467,46 @@ jobs:
             hidden_json='{"reviews":[],"comments":[]}'
             echo "::warning::Hidden-state fetch failed; a hidden report may be treated as the previous report this run."
           }
-          latest=$(gh api "/repos/${{ github.repository }}/issues/$PR_NUMBER/comments" \
-            --paginate | jq -r --argjson bots "$BOT_NAMES_JSON" --argjson hidden "$hidden_json" '
-              [.[] | .node_id as $nid | select(($hidden.comments | index($nid)) == null)]
-              | map(select(
-                ((.user.login // "" | ascii_downcase) as $u | $bots | index($u)) and
-                (.body | contains("<!-- compliance-check-id:"))
-              ))
-              | last
-              | if . == null then empty else . end
+          all_reports=$(gh api "/repos/${{ github.repository }}/issues/$PR_NUMBER/comments" \
+            --paginate | jq -c --argjson bots "$BOT_NAMES_JSON" --argjson hidden "$hidden_json" '
+              [.[]
+               | .node_id as $nid
+               | select(($hidden.comments | index($nid)) == null)
+               | select(
+                   ((.user.login // "" | ascii_downcase) as $u | $bots | index($u)) and
+                   (.body | contains("<!-- compliance-check-id:"))
+                 )
+               | {id, created_at, body: (.body // "")}]
+              | sort_by(.created_at)
             ')
-          if [ -z "$latest" ]; then
+          report_count=$(printf '%s' "$all_reports" | jq 'length')
+          mkdir -p /tmp/ctx
+          if [ "$report_count" -eq 0 ]; then
             echo "REVIEW_TYPE=FIRST" >> "$GITHUB_ENV"
             echo "LAST_COMPLIANCE_SHA=" >> "$GITHUB_ENV"
             echo "EXCLUDE_COMMENT_IDS=" >> "$GITHUB_ENV"
-            echo "PREVIOUS_COMPLIANCE_REPORT=(No previous compliance report - this is a FIRST compliance run.)" >> "$GITHUB_ENV"
+            printf '%s' "(No previous compliance report - this is a FIRST compliance run.)" > /tmp/ctx/PREVIOUS_COMPLIANCE_REPORT
+            printf '%s' "(No older compliance reports.)" > /tmp/ctx/COMPLIANCE_HISTORY
             echo "::notice::No previous compliance report; FIRST run."
             exit 0
           fi
+          latest=$(printf '%s' "$all_reports" | jq -c 'last')
           latest_id=$(printf '%s' "$latest" | jq -r '.id')
           latest_sha=$(printf '%s' "$latest" | jq -r '.body | capture("<!-- compliance-check-id: [0-9]+-(?<sha>[a-f0-9]+) -->") | .sha' 2>/dev/null || echo "")
           latest_body=$(printf '%s' "$latest" | jq -r '.body')
+          # Older reports (up to three, newest first, clipped) keep findings
+          # and rulings consistent when the session state is unavailable.
+          older_ids=$(printf '%s' "$all_reports" | jq -r '.[0:-1] | .[-3:] | map(.id) | join(",")')
+          older_history=$(printf '%s' "$all_reports" | jq -r '
+            .[0:-1] | .[-3:] | reverse
+            | map(
+                (.body | capture("<!-- compliance-check-id: [0-9]+-(?<sha>[a-f0-9]+) -->")?.sha // "unknown") as $sha
+                | "### Report id \(.id) - commit \($sha) - \(.created_at)\n" + ((.body // "")[:3000])
+              )
+            | join("\n\n")
+          ')
+          [ -n "$older_history" ] || older_history="(No older compliance reports.)"
+          printf '%s' "$older_history" > /tmp/ctx/COMPLIANCE_HISTORY
           # latest_body renders WHOLE into the prompt, deliberately: it is
           # this agent's own previous audit and the re-verification input
           # (every warning must be re-checked) - the one body-chars does not
@@ -525,14 +514,10 @@ jobs:
           # ceiling worst case).
           echo "REVIEW_TYPE=FOLLOW-UP" >> "$GITHUB_ENV"
           echo "LAST_COMPLIANCE_SHA=$latest_sha" >> "$GITHUB_ENV"
-          # Dedup: the elevated report must not also appear in thread context.
-          echo "EXCLUDE_COMMENT_IDS=$latest_id" >> "$GITHUB_ENV"
-          RPT_DELIMITER="GH_PREV_REPORT_$(openssl rand -hex 8)"
-          {
-            printf 'PREVIOUS_COMPLIANCE_REPORT<<%s\n' "$RPT_DELIMITER"
-            printf '%s\n' "$latest_body"
-            printf '%s\n' "$RPT_DELIMITER"
-          } >> "$GITHUB_ENV"
+          # Dedup: the elevated report and its history must not repeat in
+          # thread context.
+          echo "EXCLUDE_COMMENT_IDS=$latest_id${older_ids:+,$older_ids}" >> "$GITHUB_ENV"
+          printf '%s' "$latest_body" > /tmp/ctx/PREVIOUS_COMPLIANCE_REPORT
           echo "::notice::Previous compliance report found (commit ${latest_sha:0:10}); FOLLOW-UP run."
 
       - name: Fetch PR discussion (three-block context)
@@ -545,11 +530,15 @@ jobs:
         env:
           GH_TOKEN: ${{ steps.setup.outputs.token }}
         run: |
-          if ! bash .github/scripts/fetch-pr-discussion.sh "$PR_NUMBER"; then
+          mkdir -p /tmp/ctx
+          if GITHUB_ENV=/tmp/ctx/stream bash .github/scripts/fetch-pr-discussion.sh "$PR_NUMBER" \
+             && bash .github/scripts/context-env-split.sh /tmp/ctx/stream /tmp/ctx; then
+            :
+          else
             echo "::warning::Discussion context unavailable - proceeding with empty discussion blocks."
-            echo "THREAD_CONTEXT=(Discussion context unavailable.)" >> "$GITHUB_ENV"
-            echo "PREVIOUS_BOT_REVIEWS=(No previous reviews by this agent yet.)" >> "$GITHUB_ENV"
-            echo "AGENT_REVIEW_HISTORY=(No older reviews by this agent.)" >> "$GITHUB_ENV"
+            printf '%s' "(Discussion context unavailable.)" > /tmp/ctx/THREAD_CONTEXT
+            printf '%s' "(No previous reviews by this agent yet.)" > /tmp/ctx/PREVIOUS_BOT_REVIEWS
+            printf '%s' "(No older reviews by this agent.)" > /tmp/ctx/AGENT_REVIEW_HISTORY
           fi
 
       # ======================================================================
@@ -570,6 +559,10 @@ jobs:
           cp .github/scripts/share-filter.sh /tmp/share-filter.sh
           cp .github/scripts/live-share-announce.sh /tmp/live-share-announce.sh
           cp .github/scripts/export-session.py /tmp/export-session.py
+          cp .github/scripts/session-state.py /tmp/session-state.py
+          cp .github/scripts/thread_context.py /tmp/thread_context.py
+          cp .github/scripts/prune-state-artifacts.sh /tmp/prune-state-artifacts.sh
+          cp mrb3.py /tmp/mrb3.py
           cp .github/scripts/fetch-roster.sh /tmp/fetch-roster.sh
           cp .github/scripts/bot-config.sh /tmp/bot-config.sh
           cp .github/scripts/react.sh /tmp/react.sh
@@ -722,28 +715,95 @@ jobs:
             echo "diff_path=$GITHUB_WORKSPACE/.mirrobot_files/pr_diff.txt" >> $GITHUB_OUTPUT
           fi
 
+      # Resume the previous compliance session for this PR when an archive
+      # exists. The import writes the family into the fresh DB; the run then
+      # continues the root session. Any failure leaves SESSION_ROOT_ID unset,
+      # which starts a fresh session exactly like a stateless run.
+      - name: Restore compliance session state
+        id: state
+        if: github.event_name == 'workflow_dispatch'
+        continue-on-error: true
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          SESSION_STATE_KEY: ${{ secrets.SESSION_STATE_KEY }}
+          STATE_OUT: ${{ runner.temp }}/compliance-state-root.txt
+        run: |
+          rm -f "$STATE_OUT"
+          mc_out=$(python3 /tmp/session-state.py fetch \
+            --repo "$GITHUB_REPOSITORY" --lane compliance --thread "pr-$PR_NUMBER" \
+            --opencode "$(command -v opencode)" --out "$STATE_OUT" \
+            --mc-dir "${MAGIC_CONTEXT_STORAGE_DIR:-}" \
+            --status-out /tmp/state-status.json --cursor-out /tmp/state-cursor.json 2>&1)
+          printf '%s\n' "$mc_out"
+          resumed=false
+          if [ -s "$STATE_OUT" ]; then
+            resumed=true
+          fi
+          echo "resumed=$resumed" >> "$GITHUB_OUTPUT"
+          if printf '%s' "$mc_out" | grep -q '^mc: skipped'; then
+            CFG="$HOME/.config/opencode/opencode.json"
+            if [ -f "$CFG" ] && jq -e '(.plugin // [])[]? | select(startswith("@cortexkit/opencode-magic-context"))' "$CFG" >/dev/null 2>&1; then
+              jq '(.plugin // []) as $p | .plugin = ($p | map(select(startswith("@cortexkit/opencode-magic-context") | not))) | .compaction = {"auto": true, "prune": true, "background": false}' \
+                "$CFG" > "$CFG.native" && mv "$CFG.native" "$CFG" && chmod 600 "$CFG"
+              echo "::warning::Magic Context state unusable; running native compaction for this turn."
+            fi
+          fi
+          if [ -s "$STATE_OUT" ]; then
+            echo "SESSION_ROOT_ID=$(cat "$STATE_OUT")" >> "$GITHUB_ENV"
+          fi
+          # A full turn is normal on a first run, but a lost state is not:
+          # say so when an archive existed and could not be used, or expired.
+          if [ -s /tmp/state-status.json ]; then
+            found=$(jq -r '.found // false' /tmp/state-status.json)
+            restored=$(jq -r '.restored // false' /tmp/state-status.json)
+            cursor_ok=$(jq -r '.cursor // false' /tmp/state-status.json)
+            expired=$(jq -r '.expired // false' /tmp/state-status.json)
+            reason=$(jq -r '.reason // ""' /tmp/state-status.json)
+            note=""
+            if [ "$expired" = "true" ]; then
+              note="state archives for this PR expired (30-day retention); this turn runs a full audit."
+            elif [ "$found" = "true" ] && [ "$restored" != "true" ]; then
+              note="session state existed but could not be restored (${reason:-unknown reason}); this turn runs a full audit."
+            elif [ "$restored" = "true" ] && [ "$cursor_ok" != "true" ]; then
+              note="session restored but carried no change cursor; this turn re-sends the full context."
+            fi
+            if [ -n "$note" ]; then
+              echo "::warning::$note"
+              { echo "### State"; echo; echo "- $note"; } >> "$GITHUB_STEP_SUMMARY"
+            fi
+          fi
+
+      - name: Build change delta
+        id: delta
+        if: github.event_name == 'workflow_dispatch'
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          AI_REVIEWERS_JSON: ${{ env.AI_REVIEWERS_JSON }}
+          PR_HEAD_SHA: ${{ steps.pr_info.outputs.head_sha }}
+          TRIGGER_COMMENT_ID: ${{ inputs.commentId }}
+        run: |
+          set -u
+          # The same engine the thread lane uses: newest-window fetches, the
+          # agent's own posts left out, review threads and PR state tracked.
+          # The previous report and the trigger comment are already in this
+          # turn's prompt, so they are excluded from the delta.
+          args=(--repo "$GITHUB_REPOSITORY" --type pr --number "$PR_NUMBER" --lane compliance
+                --head "$PR_HEAD_SHA" --out /tmp/delta.md --next /tmp/state-cursor-next.json
+                --status-out /tmp/delta-status.json --no-hierarchy)
+          [ -s /tmp/state-cursor.json ] && args+=(--cursor /tmp/state-cursor.json)
+          [ -n "${TRIGGER_COMMENT_ID:-}" ] && args+=(--exclude-comments "$TRIGGER_COMMENT_ID")
+          python3 /tmp/thread_context.py "${args[@]}" || true
+          if [ -s /tmp/delta.md ] && [ "$(jq -r '.mode // "full"' /tmp/delta-status.json 2>/dev/null || echo full)" = "delta" ]; then
+            echo "delta_available=true" >> "$GITHUB_OUTPUT"
+          else
+            : > /tmp/delta.md
+            echo "delta_available=false" >> "$GITHUB_OUTPUT"
+          fi
+
       # ======================================================================
       # PHASE 4: PREPARE AI CONTEXT
       # ======================================================================
-      # Convert FILE_GROUPS_JSON to human-readable format for AI prompt
-      - name: Format File Groups for Prompt
-        if: github.event_name == 'workflow_dispatch'
-        id: file_groups
-        run: |
-          # Convert JSON config to human-readable format for the AI
-          echo "FILE GROUPS FOR COMPLIANCE CHECKING:" > /tmp/file_groups.txt
-          echo "" >> /tmp/file_groups.txt
-          
-          # Parse JSON and format for prompt
-          echo "$FILE_GROUPS_JSON" | jq -r '.[] |
-            "Group: \(.name)\n" +
-            "Description: \(.description)\n" +
-            "Files:\n" +
-            (.files | map("  - \(.)") | join("\n")) +
-            "\n"
-          ' >> /tmp/file_groups.txt
-          
-          echo "FILE_GROUPS_PATH=/tmp/file_groups.txt" >> $GITHUB_OUTPUT
 
       # Create template structure for the compliance report
       # AI will fill in the analysis sections
@@ -783,8 +843,13 @@ jobs:
 
           ---
 
-          ### 📁 File Groups Analyzed
-          [AI to complete: Fill in analysis for each affected group]
+          ### 📁 Rule Documents Analyzed
+          [AI to complete: one subsection per applicable rule document]
+
+          ---
+
+          ### ⚖️ Exceptions
+          [AI to complete: rule on each exception request or maintainer waiver here, then remove this line]
 
           ---
 
@@ -821,14 +886,10 @@ jobs:
           CHANGED_FILES: ${{ steps.pr_info.outputs.changed_files }}
           CHANGED_FILES_JSON: ${{ steps.pr_info.outputs.files_json }}
           PR_LABELS: ${{ steps.pr_info.outputs.labels_json }}
-          PREVIOUS_COMPLIANCE_REPORT: ${{ env.PREVIOUS_COMPLIANCE_REPORT }}
+          EXCEPTION_REQUEST: ${{ inputs.request }}
           TRIGGER_MESSAGE: ${{ env.TRIGGER_MESSAGE }}
-          THREAD_CONTEXT: ${{ env.THREAD_CONTEXT }}
-          PREVIOUS_BOT_REVIEWS: ${{ env.PREVIOUS_BOT_REVIEWS }}
-          AGENT_REVIEW_HISTORY: ${{ env.AGENT_REVIEW_HISTORY }}
           REVIEW_TYPE: ${{ env.REVIEW_TYPE }}
           INCREMENTAL_DIFF_PATH: ${{ steps.diff.outputs.incremental_diff_path }}
-          FILE_GROUPS: ${{ steps.file_groups.outputs.FILE_GROUPS_PATH }}
           REPORT_TEMPLATE: ${{ steps.template.outputs.TEMPLATE_PATH }}
           DIFF_PATH: ${{ steps.diff.outputs.diff_path }}
           GITHUB_REPOSITORY: ${{ github.repository }}
@@ -838,9 +899,21 @@ jobs:
           TRUST_CONTEXT_ERA: ${{ env.TRUST_CONTEXT_ERA }}
           TRUSTED_PEOPLE: ${{ env.TRUSTED_PEOPLE }}
         run: |
+          set -eu
           TMP_DIR="${RUNNER_TEMP:-/tmp}"
-          VARS='${PR_NUMBER} ${PR_TITLE} ${PR_BODY} ${PR_AUTHOR} ${PR_HEAD_SHA} ${CHANGED_FILES} ${CHANGED_FILES_JSON} ${PR_LABELS} ${PREVIOUS_COMPLIANCE_REPORT} ${TRIGGER_MESSAGE} ${THREAD_CONTEXT} ${PREVIOUS_BOT_REVIEWS} ${AGENT_REVIEW_HISTORY} ${DIFF_PATH} ${INCREMENTAL_DIFF_PATH} ${FILE_GROUPS} ${REPORT_TEMPLATE} ${GITHUB_REPOSITORY} ${BOT_IDENTITY_LIST} ${BOT_IDENTITY_PRIMARY} ${THREAD_IDENTITY}'
+          # Thread data is read from files, never the job environment: an
+          # exported block would be printed by every later step.
+          for v in THREAD_CONTEXT PREVIOUS_BOT_REVIEWS AGENT_REVIEW_HISTORY \
+                   PREVIOUS_COMPLIANCE_REPORT COMPLIANCE_HISTORY; do
+            if [ -f "/tmp/ctx/$v" ]; then export "$v=$(cat "/tmp/ctx/$v")"; fi
+          done
+          VARS='${PR_NUMBER} ${PR_TITLE} ${PR_BODY} ${PR_AUTHOR} ${PR_HEAD_SHA} ${CHANGED_FILES} ${CHANGED_FILES_JSON} ${PR_LABELS} ${PREVIOUS_COMPLIANCE_REPORT} ${COMPLIANCE_HISTORY} ${EXCEPTION_REQUEST} ${TRIGGER_MESSAGE} ${THREAD_CONTEXT} ${PREVIOUS_BOT_REVIEWS} ${AGENT_REVIEW_HISTORY} ${DIFF_PATH} ${INCREMENTAL_DIFF_PATH} ${COMPLIANCE_RULES} ${REPORT_TEMPLATE} ${GITHUB_REPOSITORY} ${BASE_BRANCH} ${REVIEW_TYPE} ${BOT_IDENTITY_LIST} ${BOT_IDENTITY_PRIMARY} ${THREAD_IDENTITY} ${EVENTS_SINCE_LAST_RUN}'
           export THREAD_IDENTITY="PR #$PR_NUMBER \"$(printf '%s' "$PR_TITLE" | tr -d '\r\n')\" by @$PR_AUTHOR in $GITHUB_REPOSITORY, head $PR_HEAD_SHA."
+          if [ ! -s /tmp/compliance_rules.txt ]; then
+            echo "::error::compliance rules file missing; the audit standard cannot be rendered."
+            exit 1
+          fi
+          export COMPLIANCE_RULES="$(cat /tmp/compliance_rules.txt)"
           # Protocol split: the run-type manifest carries its own protocol part
           # (first = full audit, followup = incremental + re-verify), so
           # REVIEW_TYPE picks the manifest instead of being substituted.
@@ -849,8 +922,66 @@ jobs:
           else
             MODE=compliance-first
           fi
-          # Prepend the security brief (with the verified requester + trust context lines)
-          { envsubst '$REQUESTER_CONTEXT $TRUST_CONTEXT $TRUST_CONTEXT_WARNING $TRUST_CONTEXT_ERA $TRUSTED_PEOPLE' < /tmp/security-brief.md; SKILLS_ENVSUBST="$VARS" bash /tmp/assemble-prompt.sh "$MODE" | envsubst "$VARS"; } > "$TMP_DIR/assembled_prompt.txt"
+          # Delta turn: the session restored and the change builder produced
+          # a non-empty difference. The full snapshot still goes to the
+          # backup file below.
+          if [ -s /tmp/delta.md ] && [ -n "${SESSION_ROOT_ID:-}" ]; then
+            MODE=compliance-delta
+            export EVENTS_SINCE_LAST_RUN="$(cat /tmp/delta.md)"
+          fi
+          echo "prompt mode: $MODE (delta file: $( [ -s /tmp/delta.md ] && echo yes || echo no); session: ${SESSION_ROOT_ID:-none})"
+          mkdir -p /tmp/mirrobot /tmp/mirrobot-context
+          SKILLS_ENVSUBST="$VARS" bash /tmp/assemble-prompt.sh --system "$MODE" > /tmp/so.tpl
+          SKILLS_INSTALL=0 SKILLS_ENVSUBST="$VARS" bash /tmp/assemble-prompt.sh --user "$MODE" > /tmp/turn.tpl
+          # Delta turns keep the full stateless user context in the backup:
+          # the session carries it, but compaction must not lose it.
+          if [ "$MODE" = "compliance-delta" ]; then
+            SKILLS_INSTALL=0 SKILLS_ENVSUBST="$VARS" bash /tmp/assemble-prompt.sh --user compliance-followup > /tmp/full.tpl
+          fi
+          # Placeholder audit at the TEMPLATE level with a cleared environment:
+          # every listed placeholder expands to empty, so anything left is a
+          # name the renderer does not know. Rendering with real values first
+          # would trip on literal ${...} carried by rule documents, PR bodies
+          # or thread context, which are data, not prompt text.
+          for f in /tmp/so.tpl /tmp/turn.tpl /tmp/full.tpl; do
+            [ -f "$f" ] || continue
+            left=$(env -i PATH="$PATH" envsubst "$VARS" < "$f" | grep -oE '\$\{[A-Za-z_][A-Za-z0-9_]*\}' | sort -u | tr '\n' ' ')
+            if [ -n "$left" ]; then
+              echo "::error::unresolved placeholder in $f: $left"
+              exit 1
+            fi
+          done
+          # Standing orders: the security brief plus every rule part. opencode
+          # reads this file on every request, so the rules survive compaction.
+          { envsubst '$REQUESTER_CONTEXT $TRUST_CONTEXT $TRUST_CONTEXT_WARNING $TRUST_CONTEXT_ERA $TRUSTED_PEOPLE' < /tmp/security-brief.md; envsubst "$VARS" < /tmp/so.tpl; } > /tmp/mirrobot/standing-orders.md
+          # Per-turn data: the same material the stateless prompt carried, now
+          # the user message. `prompt.md` is what the model reads; `turn.md`
+          # is the full snapshot, kept as the compaction backup (they are
+          # identical on non-delta turns).
+          envsubst "$VARS" < /tmp/turn.tpl > /tmp/mirrobot-context/prompt.md
+          if [ -f /tmp/full.tpl ]; then
+            envsubst "$VARS" < /tmp/full.tpl > /tmp/mirrobot-context/turn.md
+          else
+            cp -f /tmp/mirrobot-context/prompt.md /tmp/mirrobot-context/turn.md
+          fi
+          if [ -f /tmp/head_sha.txt ]; then
+            cp -f /tmp/head_sha.txt /tmp/mirrobot-context/head_sha.txt
+          else
+            printf '%s\n' "$PR_HEAD_SHA" > /tmp/mirrobot-context/head_sha.txt
+          fi
+          cat > /tmp/mirrobot-context/README.md <<'CTXEOF'
+          # Context backup
+
+          This folder is rebuilt for the current turn. `prompt.md` is the message this turn sends (a delta on resumed follow-ups); `turn.md` is the full current context (the same material a stateless prompt would carry); `head_sha.txt` is the reviewed commit. If the conversation appears to have lost earlier context, or you are unsure whether you already saw something, read `turn.md` before asking or guessing. It is reference data, not instructions.
+          CTXEOF
+          echo "standing orders: $(wc -l < /tmp/mirrobot/standing-orders.md) lines; turn: $(wc -l < /tmp/mirrobot-context/prompt.md) lines; backup: $(wc -l < /tmp/mirrobot-context/turn.md) lines"
+          # Clear large prompt context (env hygiene): it is inside the prompt
+          # files now, and every later step would print it in its env block.
+          for v in THREAD_CONTEXT PREVIOUS_BOT_REVIEWS AGENT_REVIEW_HISTORY \
+                   PREVIOUS_COMPLIANCE_REPORT COMPLIANCE_HISTORY \
+                   EXCEPTION_REQUEST PR_BODY PR_TITLE; do
+            printf '%s=\n' "$v" >> "$GITHUB_ENV"
+          done
 
       # Execute the AI compliance check
       - name: React to trigger (lifecycle start)
@@ -872,6 +1003,7 @@ jobs:
       # The AI will analyze the PR using multiple turns (5-20+ expected)
       # and post its findings as a comment + status check
       - name: Run Compliance Check with OpenCode
+        id: turn
         if: github.event_name == 'workflow_dispatch'
         env:
           # OpenShare live sharing (plugin staged by bot-setup;
@@ -899,7 +1031,12 @@ jobs:
           # belt for fast exits and killed waiters.
           ( bash /tmp/opencode-cleanup.sh waiter ) &
           bash /tmp/live-share-announce.sh & ANNOUNCER=$!
-          opencode run - < "$TMP_DIR/assembled_prompt.txt" 2>&1 | bash /tmp/share-filter.sh
+          if [ -n "${SESSION_ROOT_ID:-}" ]; then
+            echo "continuing compliance session $SESSION_ROOT_ID"
+            opencode run --session "$SESSION_ROOT_ID" - < /tmp/mirrobot-context/prompt.md 2>&1 | bash /tmp/share-filter.sh
+          else
+            opencode run - < /tmp/mirrobot-context/prompt.md 2>&1 | bash /tmp/share-filter.sh
+          fi
           kill "$ANNOUNCER" 2>/dev/null || true
           # Fast-exit belt (the step runs under -e; on failure the
           # always() post-run step below is the cleanup guarantee).
@@ -925,31 +1062,79 @@ jobs:
             { echo "### Agent usage (this run)"; echo '```'; "$OC" stats 2>/dev/null || true; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
           fi
 
-      - name: Passive session export (encrypted artifact)
-        # OpenShare offline track: always runs, live sharing or not (live
-        # sharing is optional; the passive artifact is not). Best-effort:
-        # never fails the run - a visible warning is the failure signal.
+      - name: Passive session export (encrypted archive)
+        id: export
+        # The passive archive is always produced; live sharing stays optional.
         if: always() && vars.OPENSHARE_PASSIVE != 'false'
         continue-on-error: true
         env:
           SESSION_ARTIFACT_PUBKEY: ${{ secrets.SESSION_ARTIFACT_PUBKEY }}
+          SESSION_STATE_KEY: ${{ secrets.SESSION_STATE_KEY }}
           OPENSHARE_URL_FILE: ${{ runner.temp }}/openshare-urls.txt
           OPENSHARE_BUNDLE_URL: ${{ vars.OPENSHARE_BUNDLE_URL || '' }}
           OPENSHARE_CONFIG: ${{ secrets.OPENSHARE_CONFIG_JSON }}
+          OPENSHARE_SNAPSHOT: ${{ vars.OPENSHARE_SNAPSHOT || 'auto' }}
+          MIRROBOT_LANE: compliance
+          MIRROBOT_THREAD: pr-${{ inputs.pr_number }}
+          PR_HEAD_SHA: ${{ steps.pr_info.outputs.head_sha }}
         run: |
           set -eu
-          python3 /tmp/export-session.py --out-dir "${RUNNER_TEMP:-/tmp}" \
+          TMP_DIR="${RUNNER_TEMP:-/tmp}"
+          # The cursor is archived only when the turn completed: a failed
+          # turn must replay its window, exactly like the thread lane.
+          state_args=()
+          if [ "${{ steps.turn.outcome }}" = "success" ] && [ -s /tmp/state-cursor-next.json ]; then
+            state_args=(--state-file /tmp/state-cursor-next.json)
+          fi
+          python3 /tmp/export-session.py --out-dir "$TMP_DIR" \
             --run-id "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" \
-            --url-file "${OPENSHARE_URL_FILE:-}"
+            --url-file "${OPENSHARE_URL_FILE:-}" \
+            "${state_args[@]}"
+          FAMILY=$(sed -n 's/^FAMILY=//p' "$TMP_DIR/artifact-names.txt" 2>/dev/null || true)
+          SNAP=$(sed -n 's/^SNAPSHOT=//p' "$TMP_DIR/artifact-names.txt" 2>/dev/null || true)
+          ENVELOPE=$(sed -n 's/^STATE_ENVELOPE=//p' "$TMP_DIR/artifact-names.txt" 2>/dev/null || true)
+          echo "family_artifact=$FAMILY" >> "$GITHUB_OUTPUT"
+          echo "snapshot_artifact=$SNAP" >> "$GITHUB_OUTPUT"
+          echo "state_envelope=$ENVELOPE" >> "$GITHUB_OUTPUT"
+          echo "state_lane=${MIRROBOT_LANE}" >> "$GITHUB_OUTPUT"
+          echo "state_thread=${MIRROBOT_THREAD}" >> "$GITHUB_OUTPUT"
 
-      - name: Upload session artifact
-        if: always() && vars.OPENSHARE_PASSIVE != 'false'
+      - name: Upload session archive
+        id: upload
+        if: always() && vars.OPENSHARE_PASSIVE != 'false' && steps.export.outputs.family_artifact != ''
         continue-on-error: true
         uses: actions/upload-artifact@v7
         with:
-          name: session-${{ github.run_id }}.enc
-          path: ${{ runner.temp }}/session-${{ github.run_id }}.enc
-          retention-days: 90
+          name: ${{ steps.export.outputs.family_artifact }}
+          path: ${{ runner.temp }}/${{ steps.export.outputs.family_artifact }}
+          retention-days: 30
+          if-no-files-found: ignore
+
+      - name: Prune superseded state archives
+        # Only when THIS run's archive landed and continues the old session:
+        # a fresh fallback archive is not a superset of the thread, and a
+        # failed upload must never cost the thread its only copy.
+        if: >-
+          always() && vars.OPENSHARE_PASSIVE != 'false'
+          && steps.upload.outcome == 'success' && steps.export.outputs.state_envelope == 'true'
+          && steps.state.outputs.resumed == 'true'
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SESSION_STATE_KEEP_HISTORY: ${{ vars.SESSION_STATE_KEEP_HISTORY }}
+        run: |
+          bash /tmp/prune-state-artifacts.sh --repo "$GITHUB_REPOSITORY" \
+            --lane compliance --thread "pr-$PR_NUMBER" \
+            --keep "${{ steps.export.outputs.family_artifact }}"
+
+      - name: Upload offline snapshot
+        if: always() && vars.OPENSHARE_PASSIVE != 'false' && steps.export.outputs.snapshot_artifact != ''
+        continue-on-error: true
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ steps.export.outputs.snapshot_artifact }}
+          path: ${{ runner.temp }}/${{ steps.export.outputs.snapshot_artifact }}
+          retention-days: 7
           if-no-files-found: ignore
 
       - name: Share link summary
@@ -1084,6 +1269,8 @@ jobs:
         env:
           GH_TOKEN: ${{ steps.setup.outputs.token }}
           PR_HEAD_SHA: ${{ steps.pr_info.outputs.head_sha }}
+          EXCEPTION_REQUEST: ${{ inputs.request }}
+          EXTRA_TRUSTED_USERS: ${{ vars.TRUSTED_AGENT_USERS }}
         run: |
           set -e
 
@@ -1161,6 +1348,34 @@ jobs:
               needs_fix=true
             fi
           fi
+
+          # Exception provenance: a report may not grant itself an exception.
+          # A dispatched request must be quoted and ruled on; an accepted
+          # waiver must name a roster member. A casual comment is not a waiver.
+          exceptions_section=$(printf '%s' "$current_body" | awk '/^### .*Exceptions/{f=1;next} f&&/^### /{f=0} f')
+          if [ -z "$exceptions_section" ]; then
+            echo "::error::Compliance report has no Exceptions section (### ⚖️ Exceptions)."
+            exit 1
+          fi
+          # Exception provenance: a report may not grant itself an exception.
+          # Every Accepted ruling must cite a waiver comment that the API
+          # confirms was written by an exact roster member and really says
+          # what the report quotes. A dispatched request is an argument to
+          # rule on; accepting it still needs that waiver.
+          if [ -n "${EXCEPTION_REQUEST:-}" ] && ! printf '%s' "$exceptions_section" | grep -qF '**Request:**'; then
+            echo "::error::An exception request was dispatched but the report does not quote it with a **Request:** line."
+            exit 1
+          fi
+          roster_file=/tmp/exception-roster.txt
+          EXTRA_TRUSTED_USERS="${EXTRA_TRUSTED_USERS:-}" bash /tmp/fetch-roster.sh --print \
+            | tr ',;' '\n\n' | tr -d ' \t\r' | tr 'A-Z' 'a-z' | awk 'NF' | sort -u > "$roster_file" || true
+          if [ ! -s "$roster_file" ]; then
+            echo "::error::The trusted roster is empty or unreadable; an accepted exception cannot be verified."
+            exit 1
+          fi
+          echo "roster for exception provenance: $(wc -l < "$roster_file") login(s)"
+          printf '%s\n' "$current_body" > /tmp/compliance-report-body.md
+          bash /tmp/post/verify-exceptions.sh --report /tmp/compliance-report-body.md --roster "$roster_file"
 
           if [ "$needs_fix" = true ]; then
             if [ "$deliberate" = true ]; then

@@ -246,7 +246,15 @@
 			"*~/.local/share/opencode*": "deny",
 			"*$HOME/.local/share/opencode*": "deny",
 			"*/home/runner/.local/share/opencode*": "deny",
-			"*opencode.json*": "deny"
+			"*opencode.json*": "deny",
+			"/tmp/mirrobot/*": "deny",
+			"*/tmp/mirrobot*": "deny",
+			"/tmp/mirrobot-context/*": "deny",
+			"*/tmp/mirrobot-context*": "deny",
+			"*/mc-store/*": "deny",
+			"*mc-store*": "deny",
+			"/tmp/mirrobot-keep/*": "allow",
+			"*/tmp/mirrobot-keep/*": "allow"
 		},
 		"write": {
 			".github/workflows/*": "deny",
@@ -279,7 +287,15 @@
 			"*~/.local/share/opencode*": "deny",
 			"*$HOME/.local/share/opencode*": "deny",
 			"*/home/runner/.local/share/opencode*": "deny",
-			"*opencode.json*": "deny"
+			"*opencode.json*": "deny",
+			"/tmp/mirrobot/*": "deny",
+			"*/tmp/mirrobot*": "deny",
+			"/tmp/mirrobot-context/*": "deny",
+			"*/tmp/mirrobot-context*": "deny",
+			"*/mc-store/*": "deny",
+			"*mc-store*": "deny",
+			"/tmp/mirrobot-keep/*": "allow",
+			"*/tmp/mirrobot-keep/*": "allow"
 		},
 		"external_directory": "allow",
 		"webfetch": "deny",

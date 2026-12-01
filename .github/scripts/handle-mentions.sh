@@ -390,7 +390,7 @@ while read -r n; do
       declined=$((declined + 1)); continue
     fi
     # Genuine-mention verification: a real @<login> token for one of our
-    # USER identities (case-insensitive). Commands like /mirrobot-review and
+    # USER identities (case-insensitive). Commands like /mirrobot-check and
     # bare "mirrobot" text never create mention notifications, but the
     # re-check holds the line if a relay payload lies.
     if ! has_mention_token "$body"; then
