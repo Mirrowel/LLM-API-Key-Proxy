@@ -39,19 +39,19 @@ class MinimaxProvider(ProviderInterface):
         """Return user-defined options for a MiniMax model."""
         model_name = model_name.rsplit("/", 1)[-1]
         options = dict(self.model_definitions.get_model_options("minimax", model_name))
-        self._adapt_flash_effort(options, model_name, get_minimax_protocol())
+        self._adapt_reasoning_effort(options, model_name, get_minimax_protocol())
         return options
 
     @staticmethod
-    def _adapt_flash_effort(options: Dict[str, Any], model: str, protocol: str) -> None:
-        if model == "MiniMax-M3.1-Flash" and protocol == ANTHROPIC_PROTOCOL:
+    def _adapt_reasoning_effort(options: Dict[str, Any], model: str, protocol: str) -> None:
+        if model in {"MiniMax-M4", "MiniMax-M3.1-Flash"} and protocol == ANTHROPIC_PROTOCOL:
             effort = options.pop("reasoning_effort", None)
             if effort is not None:
                 litellm.register_model(
                     {
-                        "anthropic/MiniMax-M3.1-Flash": {
+                        f"anthropic/{model}": {
                             **litellm.model_cost.get(
-                                "anthropic/MiniMax-M3.1-Flash", {}
+                                f"anthropic/{model}", {}
                             ),
                             "litellm_provider": "anthropic",
                             "mode": "chat",
@@ -76,7 +76,7 @@ class MinimaxProvider(ProviderInterface):
         """Route the normalized request through the selected compatibility API."""
         protocol = get_minimax_protocol()
         model_name = model.rsplit("/", 1)[-1]
-        self._adapt_flash_effort(kwargs, model_name, protocol)
+        self._adapt_reasoning_effort(kwargs, model_name, protocol)
         kwargs["model"] = f"{protocol}/{model_name}"
         kwargs["api_base"] = get_minimax_endpoint(protocol=protocol)
         kwargs["custom_llm_provider"] = protocol

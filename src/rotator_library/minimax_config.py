@@ -42,6 +42,19 @@ MINIMAX_MODEL_DEFINITIONS: Dict[str, Dict[str, Any]] = {
         "thinking": ["adaptive"],
         "interleaved": True,
     },
+    "MiniMax-M4": {
+        "context_window": 1_000_000,
+        "max_output": 262_144,
+        "pricing_usd_per_million_tokens": {
+            "input": 0.80,
+            "output": 3.10,
+            "cache_read": 0.05,
+            "cache_write": None,
+        },
+        "input_modalities": ["text", "image", "video"],
+        "thinking": ["adaptive"],
+        "interleaved": True,
+    },
     "MiniMax-M3": {
         "context_window": 1_000_000,
         "pricing_usd_per_million_tokens": {
@@ -68,7 +81,7 @@ MINIMAX_MODEL_DEFINITIONS: Dict[str, Dict[str, Any]] = {
 }
 
 # Legacy metadata remains available for explicit requests and usage history.
-MINIMAX_DEFAULT_MODELS = ("MiniMax-M3.1-Flash", "MiniMax-M3")
+MINIMAX_DEFAULT_MODELS = ("MiniMax-M3.1-Flash", "MiniMax-M4", "MiniMax-M3")
 
 _REGION_ENV_VARS = {
     GLOBAL_EN: {

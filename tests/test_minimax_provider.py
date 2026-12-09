@@ -78,7 +78,7 @@ class MiniMaxProviderTests(unittest.IsolatedAsyncioTestCase):
             ), patch.object(client, "get", side_effect=AssertionError("No discovery")):
                 self.assertEqual(
                     await provider.get_models("test-key", client),
-                    ["minimax/MiniMax-M3.1-Flash", "minimax/MiniMax-M3"],
+                    ["minimax/MiniMax-M3.1-Flash", "minimax/MiniMax-M4", "minimax/MiniMax-M3"],
                 )
             with patch.object(
                 provider.model_definitions,
@@ -93,6 +93,7 @@ class MiniMaxProviderTests(unittest.IsolatedAsyncioTestCase):
                     await provider.get_models("test-key", client),
                     [
                         "minimax/MiniMax-M3.1-Flash",
+                        "minimax/MiniMax-M4",
                         "minimax/MiniMax-M3",
                         "minimax/MiniMax-M2.7",
                         "minimax/custom-model",
@@ -140,6 +141,7 @@ class MiniMaxProviderTests(unittest.IsolatedAsyncioTestCase):
                 for protocol in (OPENAI_PROTOCOL, ANTHROPIC_PROTOCOL):
                     for model in (
                         "MiniMax-M3.1-Flash",
+                        "MiniMax-M4",
                         "MiniMax-M3",
                         "MiniMax-M2.7",
                         "custom-model",
