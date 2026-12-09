@@ -70,6 +70,23 @@ class _CaptureHandler(BaseHTTPRequestHandler):
 
 
 class MiniMaxProviderTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        # Regional and per-protocol endpoint overrides on a developer machine
+        # should not override the fixture servers or default-endpoint assertions.
+        overrides = {key: "" for key in os.environ if key.startswith("MINIMAX_")}
+        self.enterContext(patch.dict(os.environ, overrides))
+
+    async def test_namespaced_model_options_and_upstream_ids(self):
+        provider = MinimaxProvider()
+        with patch.object(provider.model_definitions, "get_model_options", return_value={"temperature": 0.7}) as options:
+            self.assertEqual(provider.get_model_options("minimax/org/model"), {"temperature": 0.7})
+            options.assert_called_once_with("minimax", "org/model")
+        for protocol in (OPENAI_PROTOCOL, ANTHROPIC_PROTOCOL):
+            with patch.dict(os.environ, {"MINIMAX_API_PROTOCOL": protocol}):
+                kwargs = {}
+                await provider.transform_request(kwargs, "minimax/org/model", "test-key")
+                self.assertEqual(kwargs["model"], f"{protocol}/org/model")
+
     async def test_current_catalog_preserves_only_explicit_extra_models(self):
         provider = MinimaxProvider()
         async with httpx.AsyncClient() as client:
@@ -329,7 +346,14 @@ class MiniMaxProviderTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(metadata.capabilities.functions)
         self.assertTrue(metadata.capabilities.interleaved)
         self.assertEqual(metadata.capabilities.thinking_modes, ["adaptive", "disabled"])
-        self.assertFalse(metadata.pricing.tiers)
+        for tokens, input_rate, output_rate, cache_rate in (
+            (512_000, 0.30, 1.20, 0.06),
+            (512_001, 0.60, 2.40, 0.12),
+        ):
+            self.assertAlmostEqual(
+                registry.compute_cost("minimax/MiniMax-M3", tokens, 100, 50),
+                (tokens * input_rate + 100 * output_rate + 50 * cache_rate) / 1_000_000,
+            )
 
         flash = registry.lookup("minimax/MiniMax-M3.1-Flash")
         self.assertEqual(flash.limits.context_window, 1_000_000)

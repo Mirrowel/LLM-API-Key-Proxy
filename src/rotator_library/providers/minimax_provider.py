@@ -37,7 +37,7 @@ class MinimaxProvider(ProviderInterface):
 
     def get_model_options(self, model_name: str) -> Dict[str, Any]:
         """Return user-defined options for a MiniMax model."""
-        model_name = model_name.rsplit("/", 1)[-1]
+        model_name = model_name.removeprefix("minimax/")
         options = dict(self.model_definitions.get_model_options("minimax", model_name))
         self._adapt_reasoning_effort(options, model_name, get_minimax_protocol())
         return options
@@ -75,7 +75,7 @@ class MinimaxProvider(ProviderInterface):
     ) -> List[str]:
         """Route the normalized request through the selected compatibility API."""
         protocol = get_minimax_protocol()
-        model_name = model.rsplit("/", 1)[-1]
+        model_name = model.removeprefix("minimax/")
         self._adapt_reasoning_effort(kwargs, model_name, protocol)
         kwargs["model"] = f"{protocol}/{model_name}"
         kwargs["api_base"] = get_minimax_endpoint(protocol=protocol)

@@ -1267,11 +1267,11 @@ class ModelRegistry:
                 if tier.get("service_tier") == "standard"
             ]
             for tier in standard_tiers:
-                if tier.get("input_tokens_lte") is not None:
-                    matches = input_tokens <= tier["input_tokens_lte"]
-                else:
-                    matches = input_tokens > tier.get("input_tokens_gt", -1)
-                if matches:
+                lower = tier.get("input_tokens_gt")
+                upper = tier.get("input_tokens_lte")
+                if (lower is None or input_tokens > lower) and (
+                    upper is None or input_tokens <= upper
+                ):
                     pricing = {
                         "input_cost_per_token": tier.get("prompt"),
                         "output_cost_per_token": tier.get("completion"),

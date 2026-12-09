@@ -63,6 +63,15 @@ MINIMAX_MODEL_DEFINITIONS: Dict[str, Dict[str, Any]] = {
             "cache_read": 0.06,
             "cache_write": None,
         },
+        "pricing_tiers_usd_per_million_tokens": [
+            {
+                "service_tier": "standard",
+                "input_tokens_gt": 512_000,
+                "input": 0.60,
+                "output": 2.40,
+                "cache_read": 0.12,
+            }
+        ],
         "input_modalities": ["text", "image", "video"],
         "thinking": ["adaptive", "disabled"],
         "interleaved": True,
