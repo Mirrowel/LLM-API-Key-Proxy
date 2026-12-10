@@ -117,6 +117,7 @@ def _build_minimax_model_catalog() -> Dict[str, Dict[str, Any]]:
         pricing = definition["pricing_usd_per_million_tokens"]
         input_types = definition["input_modalities"]
         thinking_modes = definition["thinking"]
+        supported_parameters = definition["supported_parameters"]
         catalog[f"minimax/{model_id}"] = {
             "name": model_id,
             "original_id": model_id,
@@ -136,8 +137,8 @@ def _build_minimax_model_catalog() -> Dict[str, Dict[str, Any]]:
             "max_out": definition.get("max_output", 0),
             "inputs": input_types,
             "outputs": ["text"],
-            "has_tools": model_id in ("MiniMax-M3.1-Flash", "MiniMax-M4", "MiniMax-M3"),
-            "has_functions": model_id in ("MiniMax-M3.1-Flash", "MiniMax-M4", "MiniMax-M3"),
+            "has_tools": "tools" in supported_parameters,
+            "has_functions": "tools" in supported_parameters,
             "has_reasoning": bool(definition["thinking"]),
             "has_vision": "image" in input_types,
             "has_structured_output": False,
@@ -145,11 +146,7 @@ def _build_minimax_model_catalog() -> Dict[str, Dict[str, Any]]:
             "has_attachments": "file" in input_types,
             "has_interleaved": definition.get("interleaved", False),
             "thinking_modes": thinking_modes,
-            "supported_parameters": (
-                ["tools", "tool_choice", "thinking"]
-                if model_id in ("MiniMax-M3.1-Flash", "MiniMax-M4", "MiniMax-M3")
-                else []
-            ),
+            "supported_parameters": supported_parameters,
         }
     return catalog
 

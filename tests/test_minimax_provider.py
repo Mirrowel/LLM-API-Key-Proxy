@@ -374,7 +374,9 @@ class MiniMaxProviderTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(secondary.pricing.cache_write, 0.375 / 1_000_000)
         self.assertEqual(secondary.input_types, ["text"])
         self.assertEqual(secondary.capabilities.thinking_modes, ["always_on"])
-        self.assertFalse(secondary.supported_parameters)
+        self.assertTrue(secondary.capabilities.tools)
+        self.assertTrue(secondary.capabilities.functions)
+        self.assertEqual(secondary.supported_parameters, ["tools", "tool_choice"])
         self.assertEqual(
             get_minimax_endpoint(GLOBAL_EN, OPENAI_PROTOCOL),
             "https://api.minimax.io/v1",

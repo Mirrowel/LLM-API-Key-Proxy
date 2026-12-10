@@ -30,6 +30,7 @@ MINIMAX_ENDPOINTS: Dict[str, Dict[str, str]] = {
 
 MINIMAX_MODEL_DEFINITIONS: Dict[str, Dict[str, Any]] = {
     "MiniMax-M3.1-Flash": {
+        "supported_parameters": ["tools", "tool_choice", "thinking"],
         "context_window": 1_000_000,
         "max_output": 524_288,
         "pricing_usd_per_million_tokens": {
@@ -43,6 +44,7 @@ MINIMAX_MODEL_DEFINITIONS: Dict[str, Dict[str, Any]] = {
         "interleaved": True,
     },
     "MiniMax-M4": {
+        "supported_parameters": ["tools", "tool_choice", "thinking"],
         "context_window": 1_000_000,
         "max_output": 262_144,
         "pricing_usd_per_million_tokens": {
@@ -56,6 +58,7 @@ MINIMAX_MODEL_DEFINITIONS: Dict[str, Dict[str, Any]] = {
         "interleaved": True,
     },
     "MiniMax-M3": {
+        "supported_parameters": ["tools", "tool_choice", "thinking"],
         "context_window": 1_000_000,
         "pricing_usd_per_million_tokens": {
             "input": 0.3,
@@ -77,6 +80,7 @@ MINIMAX_MODEL_DEFINITIONS: Dict[str, Dict[str, Any]] = {
         "interleaved": True,
     },
     "MiniMax-M2.7": {
+        "supported_parameters": ["tools", "tool_choice"],
         "context_window": 204_800,
         "pricing_usd_per_million_tokens": {
             "input": 0.3,
