@@ -4115,8 +4115,14 @@ PROBE
     case "$value" in yes|no) ;; *) echo "probe: $label|$value" >&2; continue ;; esac
     check "exporter: $label token accounting" yes "$value"
   done <<< "$out"
-  rc=$(cd "$root" && PYTHONUTF8=1 "$PY" decrypt_share_link.py --self-test >/dev/null 2>&1; echo $?)
-  check "decryptor: self-test (MRB1/MRB3, grouping, library)" 0 "$rc"
+  # The decryptor is an operator tool and stays out of ports (a port carries
+  # .github and mrb3.py only), so a port checkout has none to self-test.
+  if [ -f "$root/decrypt_share_link.py" ]; then
+    rc=$(cd "$root" && PYTHONUTF8=1 "$PY" decrypt_share_link.py --self-test >/dev/null 2>&1; echo $?)
+    check "decryptor: self-test (MRB1/MRB3, grouping, library)" 0 "$rc"
+  else
+    echo "SKIP: decryptor self-test (no decrypt_share_link.py in this checkout: an operator tool, absent by design in a port)"
+  fi
 }
 if [ "$PARALLEL" = 1 ]; then
   ( _P0=$PASS; _F0=$FAIL; section_begin "$SECTION_NAME"; if [ "$SECTION_ACTIVE" = 1 ]; then run_summary_section; fi
