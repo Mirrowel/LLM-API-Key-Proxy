@@ -58,7 +58,7 @@ while [ "$(date +%s)" -lt "$deadline" ]; do
       done
       rm -f "$pubfile"
       if [ -n "$blob" ]; then
-        printf '::notice::title=Live share (encrypted - decrypt with decrypt_share_link.py)::MRB1.%s\n' "$blob"
+        printf '::notice title=Live share (encrypted)::MRB1.%s\n' "$blob"
       fi
       exit 0
     fi

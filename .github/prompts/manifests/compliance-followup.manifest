@@ -1,5 +1,7 @@
-compliance-facts
 compliance-rules
+requester-rules
+trust-context
+scrub-report
 on-topic-guardrail
 scope-of-action
 identity
@@ -8,9 +10,11 @@ tool-restrictions
 error-handling
 working-style
 mission-compliance
+protocol-compliance
 severity
-protocol-compliance-followup
 context-backup
+user:compliance-facts
+user:scrub-lines
 user:trigger-message
 user:previous-reviews
 user:agent-review-history

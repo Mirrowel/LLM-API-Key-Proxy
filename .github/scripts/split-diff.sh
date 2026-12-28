@@ -15,7 +15,7 @@
 #           Exit 0 = split or no-op; exit 1 = usage/unreadable input.
 # Index  : line 1-2 are a [DIFF SPLIT ...] header marking this as an index;
 #          each following line: part name, bytes, lines, file list.
-# Used by: pr-review.yml, bot-reply.yml, compliance-check.yml (runner-side)
+# Used by: thread-turn.yml, bot-reply-guest.yml, compliance-check.yml (runner-side)
 #          and generate-review-kit.sh (agent-side, sibling in its own dir).
 set -euo pipefail
 

@@ -9,7 +9,7 @@
 #   - head-SHA file for the target PR (kit-scoped, never clobbers the
 #     thread's own /tmp/head_sha.txt)
 #   - the review instruction sets + review memory, assembled from the SAME
-#     trusted parts the pr-review workflow uses, values baked in
+#     trusted parts the thread lane uses, values baked in
 #   - the three discussion blocks (previous reviews / history / thread)
 #
 # Contract:
@@ -111,7 +111,7 @@ for _attempt in 1 2; do
   sleep 2
 done
 if [ -n "${marker_stream:-}" ]; then
-  # Rebase ladder (same doctrine as pr-review.yml): walk ALL marker SHAs
+  # Rebase ladder (same doctrine as thread-turn.yml): walk ALL marker SHAs
   # newest-first and anchor on the NEWEST REACHABLE reviewed state. After a
   # force-push the old SHAs are orphaned; anchoring on one would present a
   # full diff as "incremental". Newest reachable wins; none reachable ->
@@ -235,7 +235,7 @@ fi
 PREVIOUS_BOT_REVIEWS="${PREVIOUS_BOT_REVIEWS:-none}"
 AGENT_REVIEW_HISTORY="${AGENT_REVIEW_HISTORY:-none}"
 
-# --- instruction sets (trusted parts; same source as pr-review) ------------
+# --- instruction sets (trusted parts; the thread lane assembles the same) ---
 PULL_REQUEST_CONTEXT="PR #$PR: $PR_TITLE by $PR_AUTHOR (base: $PR_BASE, head: $PR_HEAD_SHA)"
 if [ -n "$(printf '%s' "$pr_json" | jq -r '.body // empty')" ]; then
   PULL_REQUEST_CONTEXT="$PULL_REQUEST_CONTEXT

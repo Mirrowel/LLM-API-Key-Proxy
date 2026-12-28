@@ -2,10 +2,10 @@
 # route-comment.sh — shared comment-trigger decision logic.
 #
 # The single source of truth for "does this comment trigger which agent":
-# agent-router.yml parses every incoming comment with it, bot-reply.yml
-# re-validates routed comments with it (defense in depth), and
-# scrub-fixtures.sh exercises IT (not a copy) — so routing semantics cannot
-# drift between the three.
+# agent-router.yml parses every incoming comment with it, thread-turn.yml
+# and bot-reply-guest.yml re-validate routed comments with it (defense in
+# depth), and scrub-fixtures.sh exercises IT (not a copy) — so routing
+# semantics cannot drift between the copies.
 #
 # Contract:
 #   stdin : the raw comment body
@@ -19,8 +19,11 @@
 #     what the request is; the old /mirrobot-review command is retired -
 #     "please review this" in natural language is the same request)
 #   - compound comments yield ALL matches (parallel agents, as before)
-#   - trigger words count ONLY in actual content: fenced code blocks
-#     (```), inline code (`...`), and quoted lines (> ...) are stripped first
+#   - trigger words count ONLY in actual content: HTML comments (<!-- -->),
+#     fenced code blocks (``` or ~~~), inline code (`...`), and quoted lines
+#     (>) are stripped first. The comment pass runs before the fence pass, so
+#     a fence marker inside a comment cannot flip the code state. An
+#     unterminated <!-- strips nothing (the mention then still counts).
 #   - NOTE (preserved loose matching): @mirrobot matches as a substring,
 #     identical to the original contains() guards — e.g. @mirrobotics.com
 #     triggers; tightened only if the original semantics are deliberately
@@ -28,8 +31,8 @@
 set -u
 is_pr="${1:-false}"
 
-clean=$(awk '
-  /^```/ { in_code = !in_code; next }
+clean=$(perl -0777 -pe 's/<!--.*?-->//gs' | awk '
+  /^(```|~~~)/ { in_code = !in_code; next }
   !in_code { print }
 ' | sed 's/`[^`]*`//g' | grep -v '^[[:space:]]*>' || true)
 

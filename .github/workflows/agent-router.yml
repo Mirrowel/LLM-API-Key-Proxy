@@ -118,7 +118,7 @@ jobs:
 
           # --- Shared decision logic (route-comment.sh): same cleaning and
           # matching as every former per-workflow guard, from the one file
-          # bot-reply re-validation and the fixture suite also use.
+          # the thread lane's re-validation and the fixture suite also use.
           ROUTES=$(printf '%s' "$COMMENT_BODY" | bash .github/scripts/route-comment.sh "$IS_PR")
 
           # --- Open-triggering gate (OPEN_TRIGGERING, default true). false =
@@ -135,7 +135,7 @@ jobs:
             esac
             if [ "$authorized" = "no" ] && [ -n "$TRUSTED_USERS" ]; then
               author_check=$(printf '%s' "$TRUSTED_USERS" | tr ',' '\n' | tr -d '[:space:]' | tr 'A-Z' 'a-z')
-              if printf '%s\n' "$author_check" | grep -qx "$author_lc"; then
+              if printf '%s\n' "$author_check" | grep -qxF "$author_lc"; then
                 authorized=yes
               fi
             fi
@@ -157,16 +157,10 @@ jobs:
             *" reply "*)      route_reply=true ;;
           esac
 
-          # --- Audit trail: this run's summary is the record of the decision.
-          {
-            echo "### Agent Router — comment #$COMMENT_ID on #$THREAD_NUMBER"
-            echo "- Thread is PR: $IS_PR"
-            echo "- Routes found: compliance=$route_compliance mention=$route_reply"
-            echo "- (Words inside quotes/code fences are ignored; bot authors never route.)"
-          } >> "$GITHUB_STEP_SUMMARY"
-
           dispatched=0
           failed=0
+          compliance_link=""
+          reply_link=""
           # Per-part pause (AGENT_PAUSED_PARTS_JSON): {"pr-review":true,...}
           # pauses ONE agent part; true = paused, missing key/variable =
           # not paused, malformed = loud fail (a broken kill switch must be
@@ -189,7 +183,10 @@ jobs:
               echo "::notice::Compliance Check is paused (AGENT_PAUSED_PARTS_JSON) - skipping dispatch."
             else
               echo "::notice::Routing to Compliance Check (PR #$THREAD_NUMBER)"
-              if ! gh workflow run compliance-check.yml --repo "$GITHUB_REPOSITORY" --ref "$DEFAULT_BRANCH" -f pr_number="$THREAD_NUMBER" -f commentId="$COMMENT_ID"; then
+              if out=$(gh workflow run compliance-check.yml --repo "$GITHUB_REPOSITORY" --ref "$DEFAULT_BRANCH" -f pr_number="$THREAD_NUMBER" -f commentId="$COMMENT_ID" 2>&1); then
+                compliance_link=$(printf '%s\n' "$out" | grep -oE 'https://github\.com/[^[:space:]]+/actions/runs/[0-9]+' | tail -n1 || true)
+                echo "::notice::Compliance run: ${compliance_link:-started}"
+              else
                 echo "::warning::Failed to dispatch Compliance Check for #$THREAD_NUMBER"
                 failed=1
               fi
@@ -202,15 +199,35 @@ jobs:
             else
               TYPE=issue; [ "$IS_PR" = "true" ] && TYPE=pr
               echo "::notice::Routing to the thread agent (${TYPE} #$THREAD_NUMBER)"
-              if ! gh workflow run thread-turn.yml --repo "$GITHUB_REPOSITORY" --ref "$DEFAULT_BRANCH" \
+              if out=$(gh workflow run thread-turn.yml --repo "$GITHUB_REPOSITORY" --ref "$DEFAULT_BRANCH" \
                    -f threadType="$TYPE" -f threadNumber="$THREAD_NUMBER" -f reason=mention \
-                   -f commentId="$COMMENT_ID" -f actor="$COMMENT_AUTHOR"; then
+                   -f commentId="$COMMENT_ID" -f actor="$COMMENT_AUTHOR" 2>&1); then
+                reply_link=$(printf '%s\n' "$out" | grep -oE 'https://github\.com/[^[:space:]]+/actions/runs/[0-9]+' | tail -n1 || true)
+                echo "::notice::Thread turn run: ${reply_link:-started}"
+              else
                 echo "::warning::Failed to dispatch the thread agent for #$THREAD_NUMBER"
                 failed=1
               fi
               dispatched=1
             fi
           fi
+
+          # --- Audit trail: this run's summary is the record of the decision.
+          {
+            echo "### Agent Router — comment #$COMMENT_ID on #$THREAD_NUMBER"
+            echo
+            echo "| | |"
+            echo "|---|---|"
+            echo "| Thread | $([ "$IS_PR" = "true" ] && echo 'PR' || echo 'Issue') #$THREAD_NUMBER |"
+            echo "| Author | @$COMMENT_AUTHOR ($AUTHOR_ASSOC) |"
+            echo "| Routes | compliance=$route_compliance · mention=$route_reply |"
+            if [ -n "$compliance_link" ]; then
+              echo "| Compliance run | [#${compliance_link##*/}]($compliance_link) |"
+            fi
+            if [ -n "$reply_link" ]; then
+              echo "| Thread turn | [#${reply_link##*/}]($reply_link) |"
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
 
           if [ "$dispatched" = "0" ]; then
             echo "::notice::No agent trigger found in comment #$COMMENT_ID; nothing dispatched."
@@ -311,7 +328,7 @@ jobs:
             esac
             if [ "$authorized" = "no" ] && [ -n "$TRUSTED_USERS" ]; then
               author_check=$(printf '%s' "$TRUSTED_USERS" | tr ',' '\n' | tr -d '[:space:]' | tr 'A-Z' 'a-z')
-              if printf '%s\n' "$author_check" | grep -qx "$author_lc"; then
+              if printf '%s\n' "$author_check" | grep -qxF "$author_lc"; then
                 authorized=yes
               fi
             fi
@@ -346,27 +363,40 @@ jobs:
             fi
           fi
 
-          {
-            echo "### Agent Router — discussion #${THREAD_NUMBER} (${EVENT_NAME})"
-            echo "- Author: @${COMMENT_AUTHOR} (${AUTHOR_ASSOC})"
-            echo "- Dispatching the thread agent (${EVENT_NAME} trigger)."
-          } >> "$GITHUB_STEP_SUMMARY"
-
+          discussion_link=""
           if [ "$EVENT_NAME" = "discussion" ]; then
             echo "::notice::Routing to the thread agent (new discussion #${THREAD_NUMBER}, body mention)"
-            if ! gh workflow run thread-turn.yml --repo "$GITHUB_REPOSITORY" --ref "$DEFAULT_BRANCH" \
+            if out=$(gh workflow run thread-turn.yml --repo "$GITHUB_REPOSITORY" --ref "$DEFAULT_BRANCH" \
                  -f threadType=discussion-new -f threadNumber="$THREAD_NUMBER" \
-                 -f reason=discussion_new -f actor="$COMMENT_AUTHOR"; then
+                 -f reason=discussion_new -f actor="$COMMENT_AUTHOR" 2>&1); then
+              discussion_link=$(printf '%s\n' "$out" | grep -oE 'https://github\.com/[^[:space:]]+/actions/runs/[0-9]+' | tail -n1 || true)
+            else
               echo "::error::Failed to dispatch the thread agent for discussion #$THREAD_NUMBER"
               exit 1
             fi
           else
             echo "::notice::Routing to the thread agent (discussion #${THREAD_NUMBER}, comment #$COMMENT_ID)"
-            if ! gh workflow run thread-turn.yml --repo "$GITHUB_REPOSITORY" --ref "$DEFAULT_BRANCH" \
+            if out=$(gh workflow run thread-turn.yml --repo "$GITHUB_REPOSITORY" --ref "$DEFAULT_BRANCH" \
                  -f threadType=discussion -f threadNumber="$THREAD_NUMBER" \
                  -f reason=mention -f commentId="$COMMENT_ID" \
-                 -f commentNode="${COMMENT_NODE:-}" -f actor="$COMMENT_AUTHOR"; then
+                 -f commentNode="${COMMENT_NODE:-}" -f actor="$COMMENT_AUTHOR" 2>&1); then
+              discussion_link=$(printf '%s\n' "$out" | grep -oE 'https://github\.com/[^[:space:]]+/actions/runs/[0-9]+' | tail -n1 || true)
+            else
               echo "::error::Failed to dispatch the thread agent for discussion #$THREAD_NUMBER"
               exit 1
             fi
           fi
+
+          {
+            echo "### Agent Router — discussion #${THREAD_NUMBER} (${EVENT_NAME})"
+            echo
+            echo "| | |"
+            echo "|---|---|"
+            echo "| Author | @${COMMENT_AUTHOR} (${AUTHOR_ASSOC}) |"
+            echo "| Trigger | ${EVENT_NAME} |"
+            if [ -n "$discussion_link" ]; then
+              echo "| Thread turn | [#${discussion_link##*/}]($discussion_link) |"
+            else
+              echo "| Thread turn | dispatched (run link unavailable) |"
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"

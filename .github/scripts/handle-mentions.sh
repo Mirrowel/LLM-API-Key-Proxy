@@ -4,7 +4,7 @@
 # Gives the agent "ears" outside its home repositories: the bot ACCOUNT is
 # @mentionable and review-requestable in ANY public repo; GitHub turns those
 # into account notifications. This script consumes notifications, applies the
-# skip/trust/verification gauntlet, and dispatches bot-reply in GUEST mode.
+# skip/trust/verification gauntlet, and dispatches bot-reply-guest.yml (GUEST mode).
 #
 # Two entry modes (same pipeline, same trust logic — in ONE place, battery-
 # tested; nothing downstream trusts either source):
@@ -42,7 +42,7 @@
 #                           review mode: the PR timeline's review_requested
 #                           ACTOR (who clicked the button) must pass the
 #                           trust gate — not merely the PR author.
-#   8. dispatch           — bot-reply guest mode (capped per run).
+#   8. dispatch           — bot-reply-guest.yml, the guest lane (capped per run).
 #
 # INLINE REVIEW COMMENTS (a /pulls/comments/N subject) reach this pipeline as
 # ordinary mention notifications abroad (probe-verified 2026-11-29: GitHub
@@ -57,7 +57,7 @@
 #   env: GH_TOKEN (account PAT with `notifications` scope for poll mode;
 #        any token able to read the subject APIs for relay mode),
 #        DISPATCH_GH_TOKEN (optional: a token with actions:write on the
-#        platform repo for the bot-reply dispatch - pass the workflow's
+#        platform repo for the bot-reply-guest.yml dispatch - pass the workflow's
 #        ephemeral github.token; the ACCOUNT PAT usually cannot dispatch
 #        (no write access, live-observed) and notifications are
 #        user-scoped so the ephemeral token cannot poll - hence two tokens).
@@ -235,7 +235,7 @@ while read -r n; do
   # URL with NO REST endpoints behind it (probe-verified 2026-09-09) — one
   # GraphQL fetch reconstructs trigger + authority. Notifications for
   # discussions carry no comment id, so authority = author of the NEWEST
-  # mentioning content (body or comment); bot-reply's resolve re-verifies
+  # mentioning content (body or comment); the guest lane's resolve re-verifies
   # the full thread independently.
   if [ "$subject_type" = "Discussion" ]; then
     number=$(printf '%s' "$subject_url" | sed -n 's:.*/discussions/\([0-9][0-9]*\)$:\1:p')

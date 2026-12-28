@@ -10,7 +10,8 @@
 #      (extracted from the renderers, single source: the workflows and the
 #      review kit)
 #   3. a render leaves no unresolved placeholder
-#   4. the workflow<->prompt marker coupling: pr-review's verify step greps
+#   4. the workflow<->prompt marker coupling: the thread lane's review footer
+#      verifier greps
 #      posted reviews for a marker token; the assembled review modes must
 #      teach the toolkit path that writes it
 #   5. skill delivery mechanics (inline/install/skip/fail-closed)
@@ -41,7 +42,10 @@ export ISSUE_CONTEXT='<ic>' ISSUE_NUMBER=7 ISSUE_AUTHOR=octo REVIEW_TYPE=FIRST
 export DISCUSSION_NODE_ID=D_kwDO_123 DISCUSSION_TITLE='Disc Title' DISCUSSION_REPLY_TO_NODE=''
 export PR_TITLE=t PR_BODY=b PR_LABELS=l REPORT_TEMPLATE=r DIFF_PATH=/tmp/c.txt CHANGED_FILES=c CHANGED_FILES_JSON=cj
 export TRIGGER_MESSAGE='<tm>' PREVIOUS_BOT_REVIEWS='<pbr>' AGENT_REVIEW_HISTORY='<arh>' PREVIOUS_COMPLIANCE_REPORT='<pcr>'
-export REQUESTER_CONTEXT='<requester>' TRUST_CONTEXT='<trust>' TRUST_CONTEXT_WARNING='' TRUST_CONTEXT_ERA='' TRUSTED_PEOPLE=''
+export WORKING_CONTEXT='<working>' TRUSTED_PEOPLE='<roster>' REQUESTER_TAG='@octocat (OWNER, trusted)'
+export SCRUB_LINES='<scrub lines>'
+# Guest-lane variables (the guest brief is one user message, not a split).
+export REQUESTER_CONTEXT='<requester>' TRUST_CONTEXT='<trust>' TRUST_CONTEXT_WARNING='' TRUST_CONTEXT_ERA=''
 export COMPLIANCE_RULES='<rules>' COMPLIANCE_HISTORY='<history>' EXCEPTION_REQUEST='<req>'
 export REBASE_CONTEXT='<rc>'
 export REVIEW_KIT_SUMMARY='PR #42: Review type: FOLLOW-UP | Instructions: /tmp/instructions/review.md | Incremental diff: /tmp/kit/42/incremental_diff.patch (120 lines)'
@@ -61,7 +65,8 @@ list_of() {
     | tr -d "'\${}" \
     | tr ' ' '\n' | sed '/^$/d' | sort -u | tr '\n' ' '
 }
-R_THREAD=$(list_of .github/workflows/thread-turn.yml    VARS)
+R_THREAD_SYS=$(list_of .github/workflows/thread-turn.yml SYSVARS)
+R_THREAD_USR=$(list_of .github/workflows/thread-turn.yml USERVARS)
 R_PACK=$(list_of   .github/workflows/thread-turn.yml    IVARS)
 R_KIT=$(list_of .github/scripts/generate-review-kit.sh   RVARS)
 R_GUEST=$(list_of .github/workflows/bot-reply-guest.yml  GVARS)
@@ -69,7 +74,8 @@ R_CC=$(list_of  .github/workflows/compliance-check.yml   VARS)
 
 # ---- mode -> renderer-list map (the render sites, not copies) -----------
 mode_list() { case "$1" in
-  thread-system|thread-turn)                                   printf '%s' "$R_THREAD" ;;
+  thread-system)                                               printf '%s' "$R_THREAD_SYS" ;;
+  thread-turn)                                                 printf '%s' "$R_THREAD_USR" ;;
   agentlib-review|review-memory-instructions)                  printf '%s' "$R_KIT" ;;
   agentlib-*)                                                  printf '%s' "$R_PACK" ;;
   bot-reply-guest)                                             printf '%s' "$R_GUEST" ;;
@@ -217,11 +223,13 @@ check "merge: the endpoint set exists and only the home lane writes it" yes \
     && grep -q 'assemble-prompt.sh agentlib-merge' .github/workflows/thread-turn.yml \
     && ! grep -q 'agentlib-merge\|instructions/merge.md' .github/workflows/bot-reply-guest.yml && echo yes || echo no)"
 
-# ---- 6. channel split: the stateful prompt loses no part -----------------
+# ---- 6. channel split: instructions in the system, content in the turn ----
 # The stateless default output and the system+user split carry the same parts
-# (order differs; separators are structural). Untrusted data placeholders live
-# only in the user channel; the system channel carries the rule parts, the
-# facts and the context-backup pointer.
+# (order differs; separators are structural). System = instructions: the rule
+# parts, the state-dependent wordings (working context, roster), the protocol
+# and the backup pointer. User = this turn's content: facts, requester tags,
+# scrub lines and the untrusted thread data.
+PER_TURN='\$\{(PR_BODY|PR_TITLE|PR_AUTHOR|CHANGED_FILES|PREVIOUS_COMPLIANCE_REPORT|COMPLIANCE_HISTORY|EXCEPTION_REQUEST|TRIGGER_MESSAGE|THREAD_CONTEXT|PREVIOUS_BOT_REVIEWS|AGENT_REVIEW_HISTORY|PR_LABELS|EVENTS_SINCE_LAST_RUN|PR_NUMBER|PR_HEAD_SHA|BASE_BRANCH|REVIEW_TYPE|REQUESTER_TAG|SCRUB_LINES|THREAD_IDENTITY)\}'
 for mode in compliance-first compliance-followup compliance-delta; do
   full=$(bash .github/scripts/assemble-prompt.sh "$mode")
   sys=$(bash .github/scripts/assemble-prompt.sh --system "$mode")
@@ -229,25 +237,43 @@ for mode in compliance-first compliance-followup compliance-delta; do
   printf '%s\n' "$full" | grep -v '^---$' | grep -v '^[[:space:]]*$' | sort > "$TMP/$mode.full"
   printf '%s\n%s\n' "$sys" "$usr" | grep -v '^---$' | grep -v '^[[:space:]]*$' | sort > "$TMP/$mode.split"
   check "split: $mode system+user keeps every line" yes "$(cmp -s "$TMP/$mode.full" "$TMP/$mode.split" && echo yes || echo no)"
-  bad=$(printf '%s' "$sys" | grep -oE '\$\{(PR_BODY|PR_TITLE|PR_AUTHOR|CHANGED_FILES|PREVIOUS_COMPLIANCE_REPORT|COMPLIANCE_HISTORY|EXCEPTION_REQUEST|TRIGGER_MESSAGE|THREAD_CONTEXT|PREVIOUS_BOT_REVIEWS|AGENT_REVIEW_HISTORY|PR_LABELS|EVENTS_SINCE_LAST_RUN)\}' | sort -u | tr '\n' ' ')
-  check "split: $mode system carries no untrusted data" "" "$bad"
+  bad=$(printf '%s' "$sys" | grep -oE "$PER_TURN" | sort -u | tr '\n' ' ')
+  check "split: $mode system carries no per-turn content" "" "$bad"
+  check "split: $mode system carries the state-dependent rules" yes \
+    "$(printf '%s' "$sys" | grep -qF '${WORKING_CONTEXT}' && printf '%s' "$sys" | grep -qF '${TRUSTED_PEOPLE}' && printf '%s' "$sys" | grep -q 'Trusted People Roster' && printf '%s' "$sys" | grep -q 'WHO IS ASKING' && printf '%s' "$sys" | grep -q 'SCRUB REPORT' && echo yes || echo no)"
+  check "split: $mode user carries the facts, the tag and the scrub lines" yes \
+    "$(printf '%s' "$usr" | grep -q 'THREAD FACTS' && printf '%s' "$usr" | grep -qF '${PR_NUMBER}' && printf '%s' "$usr" | grep -qF '${REQUESTER_TAG}' && printf '%s' "$usr" | grep -qF '${SCRUB_LINES}' && echo yes || echo no)"
+  check "split: $mode system carries the one protocol for the run type" yes \
+    "$(printf '%s' "$sys" | grep -q 'Protocol' && printf '%s' "$sys" | grep -q 'Run type' && ! printf '%s' "$usr" | grep -q 'Protocol for' && echo yes || echo no)"
   if [ "$mode" = "compliance-delta" ]; then
     check "split: $mode user carries the delta and the audit inputs" yes \
       "$(printf '%s' "$usr" | grep -qF '$EVENTS_SINCE_LAST_RUN' && printf '%s' "$usr" | grep -qF '${PREVIOUS_COMPLIANCE_REPORT}' && printf '%s' "$usr" | grep -qF '${EXCEPTION_REQUEST}' && ! printf '%s' "$usr" | grep -qF '$THREAD_CONTEXT' && echo yes || echo no)"
   else
     check "split: $mode user carries the context data" yes "$(printf '%s' "$usr" | grep -qF '${PR_BODY}' && printf '%s' "$usr" | grep -qF '$THREAD_CONTEXT' && printf '%s' "$usr" | grep -qF '${COMPLIANCE_HISTORY}' && printf '%s' "$usr" | grep -qF '${EXCEPTION_REQUEST}' && echo yes || echo no)"
   fi
-  check "split: $mode system carries the facts and the backup pointer" yes "$(printf '%s' "$sys" | grep -q 'THREAD FACTS' && printf '%s' "$sys" | grep -q 'CONTEXT BACKUP' && echo yes || echo no)"
+  check "split: $mode system carries the backup pointer, not the facts" yes \
+    "$(printf '%s' "$sys" | grep -q 'CONTEXT BACKUP' && ! printf '%s' "$sys" | grep -q 'THREAD FACTS' && echo yes || echo no)"
 done
+check "split: the compliance system prompt is the same across modes" yes \
+  "$( [ "$(bash .github/scripts/assemble-prompt.sh --system compliance-first)" = "$(bash .github/scripts/assemble-prompt.sh --system compliance-followup)" ] && [ "$(bash .github/scripts/assemble-prompt.sh --system compliance-first)" = "$(bash .github/scripts/assemble-prompt.sh --system compliance-delta)" ] && echo yes || echo no)"
 full=$(bash .github/scripts/assemble-prompt.sh agentlib-review)
 sys=$(bash .github/scripts/assemble-prompt.sh --system agentlib-review)
 usr=$(bash .github/scripts/assemble-prompt.sh --user agentlib-review)
 check "split: a manifest with no user parts is all system" yes "$([ "$full" = "$sys" ] && echo yes || echo no)"
 check "split: that manifest has an empty user channel" "" "$usr"
+full=$(bash .github/scripts/assemble-prompt.sh thread-system)
+sys=$(bash .github/scripts/assemble-prompt.sh --system thread-system)
+usr=$(bash .github/scripts/assemble-prompt.sh --user thread-system)
+check "split: the thread system is all system" yes "$([ -z "$usr" ] && [ "$full" = "$sys" ] && echo yes || echo no)"
+bad=$(printf '%s' "$sys" | grep -oE "$PER_TURN" | sort -u | tr '\n' ' ')
+check "split: the thread system carries no per-turn content" "" "$bad"
+check "split: the thread system carries the roster and the working context" yes \
+  "$(printf '%s' "$sys" | grep -qF '${WORKING_CONTEXT}' && printf '%s' "$sys" | grep -qF '${TRUSTED_PEOPLE}' && echo yes || echo no)"
 full=$(bash .github/scripts/assemble-prompt.sh thread-turn)
 sys=$(bash .github/scripts/assemble-prompt.sh --system thread-turn)
 usr=$(bash .github/scripts/assemble-prompt.sh --user thread-turn)
 check "split: the thread turn manifest is a pure user message" yes "$([ -z "$sys" ] && [ "$full" = "$usr" ] && echo yes || echo no)"
+check "split: the thread turn user carries the identity fact" yes "$(printf '%s' "$usr" | grep -qF '${THREAD_IDENTITY}' && echo yes || echo no)"
 
 # prune superseded prompt-cache generations (keep only the current key)
 ls -dt "$FIXROOT"/prompts-* 2>/dev/null | awk 'NR>1' | xargs -r rm -rf

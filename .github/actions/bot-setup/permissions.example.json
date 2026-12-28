@@ -186,7 +186,17 @@
 			"telnet*": "deny",
 			"ftp*": "deny",
 			"tftp*": "deny",
-			"nmap*": "deny"
+			"nmap*": "deny",
+			"*GITHUB_ENV*": "deny",
+			"*GITHUB_OUTPUT*": "deny",
+			"*GITHUB_STEP_SUMMARY*": "deny",
+			"*sed -i*/tmp/post*": "deny",
+			"*cp * /tmp/post*": "deny",
+			"*mv * /tmp/post*": "deny",
+			"*tee /tmp/post*": "deny",
+			"*chmod */tmp/post*": "deny",
+			"* > /tmp/post*": "deny",
+			"* >> /tmp/post*": "deny"
 		},
 		"read": {
 			"*": "allow",
@@ -254,7 +264,9 @@
 			"*/mc-store/*": "deny",
 			"*mc-store*": "deny",
 			"/tmp/mirrobot-keep/*": "allow",
-			"*/tmp/mirrobot-keep/*": "allow"
+			"*/tmp/mirrobot-keep/*": "allow",
+			"/tmp/post/*": "deny",
+			"*/tmp/post/*": "deny"
 		},
 		"write": {
 			".github/workflows/*": "deny",
@@ -295,7 +307,9 @@
 			"*/mc-store/*": "deny",
 			"*mc-store*": "deny",
 			"/tmp/mirrobot-keep/*": "allow",
-			"*/tmp/mirrobot-keep/*": "allow"
+			"*/tmp/mirrobot-keep/*": "allow",
+			"/tmp/post/*": "deny",
+			"*/tmp/post/*": "deny"
 		},
 		"external_directory": "allow",
 		"webfetch": "deny",

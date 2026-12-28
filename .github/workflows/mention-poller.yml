@@ -38,9 +38,9 @@
 #                          actually happened (the anti-abuse path).
 #
 # SECURITY: this workflow never checks out PR content, never renders request
-#   bodies into prompts. Its ceiling: it can dispatch bot-reply guest runs
-#   for qualifying notifications — everything downstream re-verifies
-#   (bot-reply re-fetches the comment, re-checks the allowlist, re-checks
+#   bodies into prompts. Its ceiling: it can dispatch bot-reply-guest.yml runs
+#   for qualifying notifications - everything downstream re-verifies
+#   (the guest lane re-fetches the comment, re-checks the allowlist, re-checks
 #   the mention; guest rules govern the session).
 # ============================================================================
 
@@ -78,7 +78,7 @@ on:
 
 permissions:
   contents: read   # sparse checkout of trusted scripts
-  actions: write   # dispatch bot-reply.yml
+  actions: write   # dispatch bot-reply-guest.yml
 
 concurrency:
   group: mention-poller
@@ -90,6 +90,7 @@ jobs:
     # poller stays silent too (no guest sessions while the brain is off).
     if: vars.FOREIGN_MENTIONS_ENABLED == 'true' && vars.AGENT_PAUSED != 'true'
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - name: Sparse checkout of shared scripts
         uses: actions/checkout@v7
@@ -110,7 +111,7 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.ACCOUNT_GH_TOKEN }}
           # Dispatch token: the workflow's ephemeral token (actions: write
-          # declared above). The account PAT cannot dispatch bot-reply (no
+          # declared above). The account PAT cannot dispatch bot-reply-guest.yml (no
           # write access; notifications are user-scoped but dispatches are
           # repo-write-scoped - two tokens, two purposes).
           DISPATCH_GH_TOKEN: ${{ github.token }}

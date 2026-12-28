@@ -91,6 +91,12 @@ fi
 note "Posting $EVENT review on $REPO#$PR at $SHA ($COUNT inline comment(s))"
 resp=$(gh api --method POST -H "Accept: application/vnd.github+json" \
   "repos/$REPO/pulls/$PR/reviews" --input "$PAYLOAD")
-printf 'review_id=%s url=%s\n' \
-  "$(printf '%s' "$resp" | jq -r '.id')" \
-  "$(printf '%s' "$resp" | jq -r '.html_url // empty')"
+review_id=$(printf '%s' "$resp" | jq -r '.id')
+review_url=$(printf '%s' "$resp" | jq -r '.html_url // empty')
+printf 'review_id=%s url=%s\n' "$review_id" "$review_url"
+# Receipt for the post-turn footer verifier: it fetches this review directly
+# instead of sleeping and re-listing every review. The verifier checks repo
+# and PR before trusting it, so a cross-PR review cannot be verified here.
+jq -n --arg repo "$REPO" --arg pr "$PR" --arg id "$review_id" --arg sha "$SHA" \
+  --arg url "$review_url" '{repo: $repo, pr: $pr, id: $id, sha: $sha, url: $url}' \
+  > "${REVIEW_RECEIPT_PATH:-/tmp/review-receipt.json}"

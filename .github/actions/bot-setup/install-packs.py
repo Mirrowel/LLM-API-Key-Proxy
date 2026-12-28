@@ -682,70 +682,87 @@ def opencode_binary():
 
 
 def opencode_report(binary):
-    """Print any plugin load error and the names of the skills opencode discovers."""
-    # One boot answers both: with plugins loaded, its stderr carries plugin errors and its
-    # stdout the skill listing. Project config is switched off so this boot never reads
-    # anything from the workspace, which can still be an unscrubbed checkout at this point.
-    # Loading plugins waits for the plugin SDK opencode installs into each of its config
-    # directories before the first one loads (about 5 seconds per directory on a fresh
-    # runner, 20 to 70 when the package registry is slow).
+    """Return the plugin/skill boot report lines (the caller prints them).
+
+    The boot installs any missing SDK and config-plugin packages, so it runs
+    concurrently with the extension jobs and its cost overlaps them. Its
+    stdout carries every skill's full text, which may be private; only the
+    names leave this function.
+    """
     env = dict(os.environ, OPENCODE_DISABLE_PROJECT_CONFIG="1")
     with tempfile.TemporaryFile() as buffer:
-        # opencode can exit before a large stdout pipe has drained (the listing was cut at
-        # 128 KiB on a Linux runner), so it writes to an unlinked temp file instead. The
-        # listing carries every skill's full text, which may be private: only names leave it.
         try:
-            boot = subprocess.run([binary, "debug", "skill", "--print-logs", "--log-level", "ERROR"], stdout=buffer,
-                                  stderr=subprocess.PIPE, env=env, timeout=240)
+            boot = subprocess.run(
+                [binary, "debug", "skill", "--print-logs", "--log-level", "ERROR"],
+                stdout=buffer, stderr=subprocess.PIPE, env=env, timeout=240)
         except (OSError, subprocess.TimeoutExpired) as error:
-            say(f"content check did not finish: {type(error).__name__}", "warning")
-            return
+            return [f"plugin check did not finish: {type(error).__name__}"]
         buffer.seek(0)
         listing = buffer.read()
-    problems = [line for line in boot.stderr.decode("utf-8", errors="replace").splitlines() if "plugin" in line.lower()]
+    lines = []
+    problems = [line for line in boot.stderr.decode("utf-8", errors="replace").splitlines()
+                if "plugin" in line.lower()]
     for line in problems:
-        say(f"plugin error: {line[-300:]}", "warning")
+        lines.append(f"plugin error: {line[-300:]}")
     if not problems:
-        say("plugin load check: no errors")
+        lines.append("plugin load check: no errors")
     try:
         names = sorted(str(item.get("name")) for item in json.loads(listing.decode("utf-8", errors="replace")))
     except (ValueError, AttributeError) as error:
-        say(f"could not list discovered skills: opencode exited with {boot.returncode} and wrote {len(listing)} bytes,"
-            f" which is not the expected listing ({type(error).__name__})", "warning")
-        return
-    say(f"skills discovered by opencode ({len(names)}): {', '.join(names)}")
+        lines.append(f"could not list discovered skills: opencode exited with {boot.returncode} and wrote "
+                     f"{len(listing)} bytes, which is not the expected listing ({type(error).__name__})")
+        return lines
+    lines.append(f"skills discovered by opencode ({len(names)}): {', '.join(names)}")
+    return lines
+
+
+def _wait_for(job, deadline):
+    """Wait until one background job writes its status file, or the deadline passes."""
+    while not Path(job["status"]).is_file() and time.monotonic() < deadline:
+        time.sleep(0.5)
 
 
 def cmd_wait(args):
-    """Wait for every background job, relay what they reported, and print the content report."""
+    """Wait for background jobs, run the plugin/skill boot beside the extensions, relay everything."""
     jobs = json.loads((STATE / "jobs.json").read_text()) if (STATE / "jobs.json").is_file() else []
     deadline = time.monotonic() + args.timeout
-    while any(not Path(job["status"]).is_file() for job in jobs) and time.monotonic() < deadline:
-        time.sleep(1)
-    for job in jobs:
+    skills_jobs = [job for job in jobs if job["name"] == "upstream-skills"]
+    extension_jobs = [job for job in jobs if job["name"] != "upstream-skills"]
+    # The boot lists the skills, so it starts after the skill fetch lands.
+    # It then runs beside the extensions: a warm boot (the normal case) is a
+    # few seconds and costs nothing extra; a cold boot is installing the
+    # plugin packages the rest of the run needs anyway.
+    for job in skills_jobs:
+        _wait_for(job, deadline)
+        if Path(job["log"]).is_file():
+            for line in Path(job["log"]).read_text(errors="replace").splitlines():
+                if line.strip():
+                    say(line)
+    # Warm caches mean the agent's own opencode boot will load the plugins and
+    # SDK from disk; repeating that boot here would spend the same seconds
+    # twice. Run it only when a cache missed (the boot is what installs and
+    # lets the save steps capture the result).
+    skip_boot = (os.environ.get("PLUGIN_CACHE_HIT") == "true"
+                 and os.environ.get("SDK_CACHE_HIT") == "true")
+    binary = None if skip_boot else opencode_binary()
+    pool = ThreadPoolExecutor(max_workers=1) if binary else None
+    boot = pool.submit(opencode_report, binary) if pool else None
+    for job in extension_jobs:
+        _wait_for(job, deadline)
         if not Path(job["status"]).is_file():
             say(f"background job '{job['label']}' did not finish in {args.timeout}s and was stopped", "warning")
             try:
                 os.kill(job["pid"], getattr(signal, "SIGKILL", signal.SIGTERM))
             except OSError:
                 pass
-    for job in jobs:
-        if job["name"] == "upstream-skills":
-            if Path(job["log"]).is_file():
-                for line in Path(job["log"]).read_text(errors="replace").splitlines():
-                    if line.strip():
-                        say(line)
-        else:
-            relay_extension(job)
-        # How long the wait was held by each job: the log shows what setup waited for.
+        relay_extension(job)
         if Path(job["status"]).is_file():
-            say(f"content: background job '{job['label']}' finished in {os.path.getmtime(job['status']) - job.get('started', time.time()):.1f}s")
-    binary = opencode_binary()
-    if binary:
-        opencode_report(binary)
-    else:
-        # Never a silent skip: a green setup with no content check must say so.
-        say("opencode is not installed, so the content check was skipped (no plugin check, no skill names)", "warning")
+            say(f"content: background job '{job['label']}' finished in "
+                f"{os.path.getmtime(job['status']) - job.get('started', time.time()):.1f}s")
+    if boot:
+        for line in boot.result():
+            say(line)
+        pool.shutdown(wait=False)
 
 
 def main(argv=None):

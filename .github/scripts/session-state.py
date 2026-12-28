@@ -311,6 +311,7 @@ def _write_status(path: str, found: bool, restored: bool, cursor: bool,
 def cmd_fetch(args: argparse.Namespace) -> int:
     status_out = args.status_out
     cursor_out = Path(args.cursor_out) if args.cursor_out else None
+    totals_out = Path(args.totals_out) if args.totals_out else None
     state_key = (args.state_key or os.environ.get("SESSION_STATE_KEY", "")).strip()
     out = Path(args.out) if args.out else None
     token = (args.token or os.environ.get("GITHUB_TOKEN")
@@ -396,6 +397,9 @@ def cmd_fetch(args: argparse.Namespace) -> int:
             has_cursor = isinstance(cursor, dict) and isinstance(cursor.get("v"), int)
             if has_cursor and cursor_out:
                 cursor_out.write_text(json.dumps(cursor) + "\n", encoding="utf-8")
+            totals = archive.get("totals")
+            if totals_out and isinstance(totals, dict):
+                totals_out.write_text(json.dumps(totals) + "\n", encoding="utf-8")
             if out:
                 out.parent.mkdir(parents=True, exist_ok=True)
                 out.write_text(safe_id(root) + "\n", encoding="utf-8")
@@ -434,6 +438,8 @@ def main(argv: list[str]) -> int:
     fetch.add_argument("--from-file", default="", help="local archive instead of the API (tests)")
     fetch.add_argument("--cursor-out", default="",
                        help="write the archive's delta cursor JSON here when it carries one")
+    fetch.add_argument("--totals-out", default="",
+                       help="write the archive's cumulative token totals here (for this-turn deltas)")
     fetch.add_argument("--status-out", default="",
                        help="write the fetch outcome (found/restored/cursor/reason) here")
     args = ap.parse_args(argv[1:])
