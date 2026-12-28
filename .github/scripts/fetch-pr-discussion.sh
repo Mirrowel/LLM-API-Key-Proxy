@@ -31,7 +31,10 @@
 #                                    //   summaries); longer bodies are cut
 #                                    //   with a visible [body truncated]
 #                                    //   marker - count caps alone cannot
-#                                    //   bound a 50KB single comment
+#                                    //   bound a 50KB single comment. (4000
+#                                    //   when CONTEXT_LIMITS_JSON is an
+#                                    //   object without this key; 3000 when
+#                                    //   it is unset or not an object)
 #   }
 #   Everything is "up to", newest first, deduped. FILTER BEFORE CAP, in every
 #   window: hidden (minimized) content never consumes a slot; resolved/outdated

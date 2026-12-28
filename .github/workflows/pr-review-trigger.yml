@@ -34,7 +34,7 @@
 #   dispatches it on the repository DEFAULT branch (--ref), which provides
 #   the same maintained-file guarantee workflow_run did. Note the guarantee
 #   is PARAMETRIC, not structural: a tampered copy of this file can pass
-#   any --ref it wants (e.g. a branch carrying a modified pr-review.yml).
+#   any --ref it wants (e.g. a branch carrying a modified thread-turn.yml).
 #   That is ceiling-equivalent to what a tampered pull_request_target copy
 #   can already do (reference repo secrets by name directly) - no NEW
 #   power - but do not read the --ref as a platform-enforced invariant.
@@ -70,7 +70,7 @@ on:
 
 permissions:
   statuses: write   # pending compliance-check marker only
-  actions: write    # dispatch pr-review.yml on review-wanted (the signal
+  actions: write    # dispatch thread-turn.yml on review-wanted (the signal
                     # channel). Still ZERO repo secrets - this is the
                     # ephemeral event token. A tampered copy could always
                     # declare its own permissions (documented ceiling), so
@@ -80,6 +80,7 @@ permissions:
 jobs:
   decide:
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     steps:
       # continue-on-error + RETRY: the pending status is the merge gate's
       # heartbeat — losing it to a transient API 503 silently removes the

@@ -2,7 +2,9 @@
 # react.sh — workflow-owned reaction lifecycle for agent sessions.
 #
 # Three regimes, one lifecycle everywhere: eyes (start) -> rocket (success)
-# / confused (failure) on the post that triggered the run.
+# / confused (failure) on the post that triggered the run. A cancelled run
+# (the job timeout) reaches no verdict: abort takes the eyes back and posts
+# nothing.
 #   COMMENT target: REST comment id (issues/comments/N/reactions).
 #   REVIEW-COMMENT target: REST id of an inline review comment
 #     (pulls/comments/N/reactions) - an inline-thread summon.
@@ -18,7 +20,7 @@
 # reactions/body.md) — this script is mechanical, called by the workflows only.
 #
 # Contract:
-#   react.sh <start|success|failure> <comment|review-comment|issue|discussion> <id>
+#   react.sh <start|success|failure|abort> <comment|review-comment|issue|discussion> <id>
 #     comment: REST comment id; review-comment: REST review comment id;
 #       issue: REST issue/PR number;
 #       discussion: GraphQL node id (probe-verified live 2026-09-09: the
@@ -38,7 +40,7 @@
 #         but never fails the run.
 set -uo pipefail
 
-action="${1:?usage: react.sh <start|success|failure> <comment|review-comment|issue|discussion> <id>}"
+action="${1:?usage: react.sh <start|success|failure|abort> <comment|review-comment|issue|discussion> <id>}"
 kind="${2:?target type: comment|review-comment|issue|discussion}"
 target_id="${3:?target id}"
 : "${GH_TOKEN:?}" "${GITHUB_REPOSITORY:?}"
@@ -125,6 +127,12 @@ case "$action" in
     case "$kind" in
       discussion) gq_remove EYES; gq_add CONFUSED ;;
       *)          remove_own eyes; add confused ;;
+    esac
+    ;;
+  abort)
+    case "$kind" in
+      discussion) gq_remove EYES ;;
+      *)          remove_own eyes ;;
     esac
     ;;
   *)

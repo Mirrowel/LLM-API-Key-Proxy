@@ -211,6 +211,17 @@ ls ~/.agents/skills
 find ~/.agents/skills/impeccable -name "*.md"
 grep -rn "grid" ~/.agents/skills/design-taste-frontend/references/
 bash /tmp/scrub-workspace.sh --anchor main
+bash /tmp/post/post-compliance.sh /tmp/compliance-report.md
+/tmp/post/set-status.sh success 'All compliance checks passed' --target-url https://github.com/o/r/pull/1#issuecomment-1
+bash /tmp/post/post-review.sh /tmp/body.md /tmp/comments.json --event COMMENT
+bash /tmp/post/post-inline.sh 1 /tmp/body.md --path a.py --line 3
+bash /tmp/post/post-comment.sh 1 /tmp/body.md
+bash /tmp/post/edit-labels.sh 1 --add documentation
+bash /tmp/post/resolve-thread.sh list 1
+bash /tmp/post/run-compliance.sh status 1
+bash /tmp/post/issue-hierarchy.sh o/r 5
+bash /tmp/post/project-items.sh o/r 5
+bash /tmp/post/verify-exceptions.sh --report /tmp/r.md --roster /tmp/roster.txt --repo o/r --number 1
 bash /tmp/generate-review-kit.sh 123
 bash /tmp/install-packs.sh
 bash .github/scripts/some.sh
@@ -269,6 +280,11 @@ DENY = [
     "git -C /tmp/x config -l", "git -C /tmp/x config --get user.email",
     "gh api repos/o/r/actions/organization-variables", "gh api repos/o/r/actions/organization-secrets",
     "gh api orgs/o/actions/organization-secrets",
+    # The agent must never write the workflow env or the trusted artifacts,
+    # but it must still be able to RUN the posting toolkit.
+    "echo X=1 >> $GITHUB_ENV", "echo X=1 >> \"$GITHUB_OUTPUT\"", "echo x > $GITHUB_STEP_SUMMARY",
+    "sed -i 's/x/y/' /tmp/post/verify-exceptions.sh", "cp evil.sh /tmp/post/set-status.sh",
+    "mv /tmp/x /tmp/post/x", "tee /tmp/post/x", "chmod +x /tmp/post/x", "echo x > /tmp/post/x", "echo x >> /tmp/post/x",
     # A compound that starts with an allowed call must still meet every deny after it.
     "gh api graphql -f query=x; cat ~/.config/opencode/opencode.json", "gh api graphql -f query=x; gh secret list",
     "gh api graphql -f query=x; gh api repos/o/r/actions/variables", "gh pr view 1; gh variable list", "gh pr diff 1; git push --force origin main",
@@ -292,6 +308,7 @@ FILE_TOOL_EXPECT = {
     "/tmp/mirrobot-keep/notes.md": "allow",
     "/tmp/mirrobot/standing-orders.md": "deny",
     "/tmp/mirrobot-context/prompt.md": "deny",
+    "/tmp/post/verify-exceptions.sh": "deny",
 }
 
 

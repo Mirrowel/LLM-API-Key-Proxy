@@ -6,13 +6,14 @@
 #      Hiding a review means the operator wanted it GONE: it must not count
 #      as reviewed coverage (marker anchoring, follow-up selection, report
 #      detection) anywhere. This script is the single source of "what is
-#      hidden" for every consumer (pr-review/bot-reply detection steps,
-#      generate-review-kit.sh marker hunt, compliance report detection).
+#      hidden" for every consumer (the thread and guest lanes' report
+#      detection steps, generate-review-kit.sh marker hunt, compliance
+#      report detection).
 #
 # usage  : minimized-nodes.sh <pr_number>
 #   env in : GH_TOKEN (required), GITHUB_REPOSITORY (required),
-#            QUERY_REPO (optional OWNER/NAME override - bot-reply's PR mode
-#            detects against the TARGET repo, not the home repo)
+#            QUERY_REPO (optional OWNER/NAME override - the guest lane's PR
+#            mode detects against the TARGET repo, not the home repo)
 #   env out: none (stdout only)
 #   stdout : one JSON object {"reviews":[<node-id>,...],"comments":[<node-id>,...]}
 #            - reviews: node ids of MINIMIZED pull request reviews

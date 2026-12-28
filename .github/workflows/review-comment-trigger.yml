@@ -90,7 +90,7 @@ jobs:
           # only the generic shape; the account identity has none).
           ids="${BOT_IDENTITIES_INPUT:-mirrobot-agent, mirrobot-agent[bot]}"
           if printf '%s' "$ids" | tr ',;' '\n\n' | tr 'A-Z' 'a-z' \
-             | sed 's/^[[:space:]]*//;s/[[:space:]]*$//' | awk 'NF' | grep -qx "$author_lc"; then
+             | sed 's/^[[:space:]]*//;s/[[:space:]]*$//' | awk 'NF' | grep -qxF "$author_lc"; then
             echo "::notice::Review comment authored by our own identity; not routed."
             exit 0
           fi
@@ -126,7 +126,7 @@ jobs:
             esac
             if [ "$authorized" = "no" ] && [ -n "${TRUSTED_USERS}" ]; then
               if printf '%s' "$TRUSTED_USERS" | tr ',;' '\n\n' | tr 'A-Z' 'a-z' \
-                 | sed 's/^[[:space:]]*//;s/[[:space:]]*$//' | awk 'NF' | grep -qx "$author_lc"; then
+                 | sed 's/^[[:space:]]*//;s/[[:space:]]*$//' | awk 'NF' | grep -qxF "$author_lc"; then
                 authorized=yes
               fi
             fi

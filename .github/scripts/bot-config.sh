@@ -27,8 +27,9 @@
 #     stems = vars.BOT_TRIGGERS (comma-separated raw names, if set)
 #           else derived from the resolved identity names (strips [bot])
 #     fallback "mirrobot, mirrobot-agent" only when nothing above yields.
-#     From every stem the router derives: @<stem> (mention), /<stem>-review,
-#     /<stem>_review, /<stem>-check, /<stem>_check. A stem is a RAW NAME:
+#     From every stem the router derives: @<stem> (mention), /<stem>-check,
+#     /<stem>_check. The /<stem>-review command is retired ("please review
+#     this" in natural language is the same request). A stem is a RAW NAME:
 #     no @ or / prefix in the variable (the prefixes are the derivation).
 #
 # env in : BOT_IDENTITIES_INPUT (vars.BOT_IDENTITIES passthrough, may be '')

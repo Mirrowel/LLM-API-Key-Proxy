@@ -50,6 +50,7 @@ permissions:
 jobs:
   gate:
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     steps:
       - name: Post pending compliance status
         # Redundant with the PR Review Trigger stub's own (retried) post;

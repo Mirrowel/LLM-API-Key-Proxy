@@ -59,6 +59,10 @@ inputs:
     description: 'Optional: contents of the MAGIC_CONTEXT_CONFIG_JSON secret. Magic Context is armed by listing @cortexkit/opencode-magic-context in the opencode config plugin array; when present here, this config is staged at ~/.config/cortexkit/magic-context.jsonc and the runner store path is exported. No other switch exists.'
     required: false
     default: ''
+  opencode-version:
+    description: 'Optional: opencode release the installer fetches. The installer follows its latest release unless told: 2.6.7 became latest on 2026-12-22 and every turn then exited at start on an OpenCode API balance error, on the config that had run on 1.19.6. A different installed release fails setup instead of the turn. Bump deliberately, with a live turn on the proxy first.'
+    required: false
+    default: '1.19.6'
 
 outputs:
   token:
@@ -225,10 +229,12 @@ runs:
     # wait step below exports the install directory itself.
     - name: Start the opencode install in the background
       shell: bash
+      env:
+        OPENCODE_VERSION: ${{ inputs.opencode-version }}
       run: |
         rm -f "$RUNNER_TEMP/opencode-install.done"
-        GITHUB_PATH=/dev/null nohup setsid bash -c 'set -o pipefail; curl -fsSL https://opencode.ai/install | bash; echo "$?" > "$0"' "$RUNNER_TEMP/opencode-install.done" > "$RUNNER_TEMP/opencode-install.log" 2>&1 < /dev/null &
-        echo "opencode installer started in the background."
+        VERSION="$OPENCODE_VERSION" GITHUB_PATH=/dev/null nohup setsid bash -c 'set -o pipefail; curl -fsSL https://opencode.ai/install | bash; echo "$?" > "$0"' "$RUNNER_TEMP/opencode-install.done" > "$RUNNER_TEMP/opencode-install.log" 2>&1 < /dev/null &
+        echo "opencode installer started in the background ($OPENCODE_VERSION)."
 
     # The upstream skill fetch is plain git and file copying, about 4 seconds
     # alone. It starts here, beside the installer, and is normally done by
@@ -583,13 +589,49 @@ runs:
         # The installer's own PATH export is lost when it runs in the background.
         echo "$HOME/.opencode/bin" >> "$GITHUB_PATH"
 
+    - name: Compute the plugin cache key
+      id: cache_keys
+      shell: bash
+      run: |
+        # The final plugin list, after pack fragments merged, is what opencode
+        # installs. Hashing the sorted specs gives one key per plugin set, so
+        # adding/removing/bumping a plugin is one cold run, not a stale cache.
+        CFG="$HOME/.config/opencode/opencode.json"
+        if [ -f "$CFG" ]; then
+          specs=$(jq -c '(.plugin // []) | map(tostring) | sort' "$CFG" 2>/dev/null || printf '[]')
+        else
+          specs='[]'
+        fi
+        printf 'plugins=%s\n' "$(printf '%s' "$specs" | sha256sum | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+
     - name: Read the opencode version
       id: opencode_version
       shell: bash
+      env:
+        OPENCODE_VERSION: ${{ inputs.opencode-version }}
       run: |
         bin="$(command -v opencode || true)"
         [ -n "$bin" ] || bin="$HOME/.opencode/bin/opencode"
-        echo "version=$("$bin" --version 2>/dev/null | head -n 1 | tr -d '[:space:]')" >> "$GITHUB_OUTPUT"
+        version=$("$bin" --version 2>/dev/null | head -n 1 | tr -d '[:space:]' | sed 's/^opencode//; s/^v//')
+        if [ "$version" != "$OPENCODE_VERSION" ]; then
+          echo "::error::opencode $version is installed but $OPENCODE_VERSION is pinned. This platform is validated on the pinned release; check that it is still published, or move the pin deliberately."
+          exit 1
+        fi
+        echo "version=$version" >> "$GITHUB_OUTPUT"
+
+    # opencode installs config plugins (Magic Context and any plugin a pack
+    # adds) into ~/.cache/opencode/packages before it can load them. That
+    # install is large (the Magic Context tree measures ~586 MB, 8.6k files)
+    # and used to cost 13-107 seconds on every fresh runner. The tree is
+    # public npm content, so it is cached: a cold plugin set installs once,
+    # later runs restore it. The save below runs right after the boot.
+    - name: Restore the plugin packages from the previous run
+      id: plugin_cache
+      continue-on-error: true
+      uses: actions/cache/restore@v6
+      with:
+        path: ~/.cache/opencode/packages
+        key: opencode-plugins-${{ runner.os }}-${{ runner.arch }}-${{ steps.opencode_version.outputs.version }}-${{ steps.cache_keys.outputs.plugins }}-v1
 
     # opencode installs its plugin SDK (@opencode-ai/plugin and about 28
     # dependencies) into every config directory before it loads the first
@@ -600,11 +642,11 @@ runs:
     # runner (20 to 70 when the package registry is slow), and the agent's
     # plugins import none of it. A copy from the previous run makes opencode
     # skip both. The same entry keeps opencode's model catalog (models.json,
-    # public data), which spares a small download. Cached: only the SDK's own
-    # three paths in each directory and that file, never a config file or a
-    # plugin. The key carries the opencode version, so each new release pays
-    # the install once. The cache is an optimization: when it fails, the run
-    # is exactly what it was before.
+    # public data) and the cache's own lock/version files, which spares a
+    # small download and keeps the plugin packages recognised. Cached: only
+    # the SDK's own three paths in each directory and those files, never a
+    # config file, a plugin or session data. The key carries the opencode
+    # version, so each new release pays the install once.
     - name: Restore the plugin SDK from the previous run
       id: plugin_sdk
       continue-on-error: true
@@ -617,8 +659,11 @@ runs:
           ~/.opencode/node_modules
           ~/.opencode/package.json
           ~/.opencode/package-lock.json
+          ~/.cache/opencode/bun.lock
+          ~/.cache/opencode/package.json
+          ~/.cache/opencode/version
           ~/.cache/opencode/models.json
-        key: opencode-plugin-sdk-${{ runner.os }}-${{ runner.arch }}-${{ steps.opencode_version.outputs.version }}-v2
+        key: opencode-plugin-sdk-${{ runner.os }}-${{ runner.arch }}-${{ steps.opencode_version.outputs.version }}-v3
 
     # Deliberately after the opencode install and the SDK restore. The runner
     # has two cores, and a job started before them stretches from about 4
@@ -635,9 +680,9 @@ runs:
       shell: bash
       run: mkdir -p /home/runner/.local/share/opencode/project
 
-    # Collects the download started by the prepare step. It sits right
-    # before the report boot, which loads the plugin. A failed download
-    # costs this run its live share and nothing else.
+    # Collects the download started by the prepare step. It sits right before
+    # the wait, whose boot loads the plugin. A failed download costs this run
+    # its live share and nothing else.
     - name: Stage OpenShare plugin (config + registration)
       shell: bash
       env:
@@ -680,12 +725,25 @@ runs:
 
     - name: Wait for pack extensions and report
       shell: bash
+      env:
+        PLUGIN_CACHE_HIT: ${{ steps.plugin_cache.outputs.cache-hit }}
+        SDK_CACHE_HIT: ${{ steps.plugin_sdk.outputs.cache-hit }}
       run: python3 "${GITHUB_ACTION_PATH}/install-packs.py" wait
 
-    # The wait step above is where a missing copy gets installed; keep the
-    # copies only when there was none to restore.
+    # The boot above is opencode's first run: it installs any missing SDK and
+    # plugin packages. Save both now, before the turn, so a cold upload costs
+    # one run's start time and every later run restores instead. A cache hit
+    # skips the save; both steps are best-effort.
+    - name: Keep the config plugin packages for the next run
+      if: steps.plugin_cache.outputs.cache-hit != 'true' && steps.plugin_cache.outputs.cache-primary-key != ''
+      continue-on-error: true
+      uses: actions/cache/save@v6
+      with:
+        path: ~/.cache/opencode/packages
+        key: ${{ steps.plugin_cache.outputs.cache-primary-key }}
+
     - name: Keep the plugin SDK for the next run
-      if: steps.plugin_sdk.outputs.cache-hit != 'true' && steps.opencode_version.outputs.version != ''
+      if: steps.plugin_sdk.outputs.cache-hit != 'true' && steps.plugin_sdk.outputs.cache-primary-key != ''
       continue-on-error: true
       uses: actions/cache/save@v6
       with:
@@ -696,5 +754,9 @@ runs:
           ~/.opencode/node_modules
           ~/.opencode/package.json
           ~/.opencode/package-lock.json
+          ~/.cache/opencode/bun.lock
+          ~/.cache/opencode/package.json
+          ~/.cache/opencode/version
           ~/.cache/opencode/models.json
         key: ${{ steps.plugin_sdk.outputs.cache-primary-key }}
+

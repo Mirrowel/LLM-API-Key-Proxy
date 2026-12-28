@@ -32,6 +32,9 @@ outputs:
   requester_context:
     description: 'Single-line factual requester classification for the security brief.'
     value: ${{ steps.build.outputs.requester_context }}
+  requester_tag:
+    description: 'Compact verified tag: @login (ASSOCIATION, trusted|untrusted|unknown).'
+    value: ${{ steps.build.outputs.requester_tag }}
 
 runs:
   using: "composite"
@@ -83,9 +86,29 @@ runs:
           esac
         fi
 
+        # Compact tag: the same verified facts, one line, usable per request.
+        if [ -z "$login" ]; then
+          tag="@unknown (unknown, unknown)"
+        else
+          case "$association" in
+            OWNER|MEMBER|COLLABORATOR) tag="@${login} (${association}, trusted)" ;;
+            *)
+              if [ "$trusted_listed" = "1" ]; then
+                tag="@${login} (${association:-NONE}, trusted)"
+              elif [ -z "$association" ]; then
+                tag="@${login} (unknown, unknown)"
+              else
+                tag="@${login} (${association}, untrusted)"
+              fi ;;
+          esac
+        fi
+
         echo "Requester context: $line"
         {
           echo "requester_context<<REQUESTER_CONTEXT_EOF"
           echo "$line"
           echo "REQUESTER_CONTEXT_EOF"
+          echo "requester_tag<<REQUESTER_TAG_EOF"
+          echo "$tag"
+          echo "REQUESTER_TAG_EOF"
         } >> "$GITHUB_OUTPUT"

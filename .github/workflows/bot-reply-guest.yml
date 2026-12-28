@@ -1,4 +1,5 @@
 name: Bot Reply (Guest)
+run-name: "Guest reply · ${{ inputs.targetRepo || 'guest' }} #${{ inputs.threadNumber || github.run_id }}"
 
 # EXECUTES FROM: THE DEFAULT BRANCH, always (dispatched by mention-poller.yml
 # via handle-mentions.sh; workflow_dispatch is default-branch-guaranteed).
@@ -61,11 +62,18 @@ jobs:
     # there are never ours to gate.
     if: github.event_name == 'workflow_dispatch' && vars.AGENT_PAUSED != 'true' && !fromJSON(vars.AGENT_PAUSED_PARTS_JSON || '{}')['bot-reply-guest']
     runs-on: ubuntu-latest
+    # A hung session must die on its own: the platform default is 360 minutes,
+    # and the eyes stay on the summoning post for as long as the run lives.
+    timeout-minutes: 30
     permissions:
       contents: read
       actions: write          # reserve the plugin-SDK cache (restore needs only read)
 
     env:
+      # Instruction files in the foreign worktree are not auto-loaded. Kept as
+      # untrusted data by the scrub; config, plugin, skill and executable
+      # surfaces are still removed.
+      OPENCODE_DISABLE_PROJECT_CONFIG: '1'
       # ─── EDITABLE KNOBS ──────────────────────────────────────────────────
       DIFF_SPLIT_BYTES: '1000000'
       THREAD_NUMBER: ${{ inputs.threadNumber }}
@@ -100,7 +108,7 @@ jobs:
           THREAD_NUMBER_INPUT: ${{ inputs.threadNumber }}
         run: |
           if [ -z "$TARGET_REPO_INPUT" ]; then
-            echo "::error::targetRepo dispatch input is required (guest lane — home sessions dispatch bot-reply.yml instead)."
+            echo "::error::targetRepo dispatch input is required (guest lane — home sessions dispatch thread-turn.yml instead)."
             exit 1
           fi
           case "$TARGET_REPO_INPUT" in
@@ -123,7 +131,7 @@ jobs:
           BOT_IDENTITIES_INPUT: ${{ vars.BOT_IDENTITIES || '' }}
         run: |
           raw="${BOT_IDENTITIES_INPUT:-mirrobot-agent, mirrobot-agent[bot]}"
-          # Lowercased by design (BOT_NAMES_JSON convention; see bot-reply.yml).
+          # Lowercased by design (BOT_NAMES_JSON convention; see thread-turn.yml).
           case "$raw" in
             '['*) printf 'BOT_NAMES_JSON=%s\n' "$(printf '%s' "$raw" | jq -sc 'map(ascii_downcase)')" >> "$GITHUB_ENV" ;;
             *) printf 'BOT_NAMES_JSON=%s\n' "$(printf '%s' "$raw" | tr ',;' '\n\n' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//' | awk 'NF' | jq -R . | jq -sc 'map(ascii_downcase)')" >> "$GITHUB_ENV" ;;
@@ -543,6 +551,13 @@ jobs:
           echo "::notice::Guest session validated: @${trigger_author} (${TRIGGER_KIND}) in ${TARGET_REPO}#${THREAD_NUM_INPUT}."
           echo "should_proceed=true" >> "$GITHUB_OUTPUT"
 
+      - name: Stage the reaction script for a cancel
+        # A run killed by its time limit takes the eyes back through the
+        # staged copy: after the foreign checkout the workspace is not ours.
+        # The routing checkout above already carries it.
+        if: steps.validate.outputs.should_proceed == 'true'
+        run: cp .github/scripts/react.sh /tmp/react.sh
+
       - name: Fast eyes on trigger (account mode)
         id: fast_eyes
         if: steps.validate.outputs.should_proceed == 'true' && env.ACCOUNT_TOKEN_SET == 'true'
@@ -651,12 +666,14 @@ jobs:
           cp .github/scripts/scrub-workspace.sh /tmp/scrub-workspace.sh
           cp .github/scripts/assemble-prompt.sh /tmp/assemble-prompt.sh
           cp .github/scripts/fetch-pr-discussion.sh /tmp/fetch-pr-discussion.sh
+          cp .github/scripts/scrub-report.sh /tmp/scrub-report.sh
           cp .github/scripts/generate-review-kit.sh /tmp/generate-review-kit.sh
           cp .github/scripts/react.sh /tmp/react.sh
           cp .github/scripts/opencode-cleanup.sh /tmp/opencode-cleanup.sh
           cp .github/scripts/share-filter.sh /tmp/share-filter.sh
           cp .github/scripts/live-share-announce.sh /tmp/live-share-announce.sh
           cp .github/scripts/export-session.py /tmp/export-session.py
+          cp .github/scripts/run-summary.sh /tmp/run-summary.sh
           cp .github/scripts/prune-state-artifacts.sh /tmp/prune-state-artifacts.sh
           cp mrb3.py /tmp/mrb3.py
           cp .github/scripts/split-diff.sh /tmp/split-diff.sh
@@ -749,7 +766,7 @@ jobs:
           }
           n_removed=$(grep -c '^scrub: removed' /tmp/scrub-removals.txt 2>/dev/null || true)
           n_removed=${n_removed:-0}
-          echo "SCRUB_REMOVALS_SUMMARY=${n_removed} auto-load item(s) were removed (all of them: abroad nothing is auto-load-trusted); copies at /tmp/scrub-quarantine/" >> "$GITHUB_ENV"
+          echo "SCRUB_REMOVALS_SUMMARY=${n_removed} config/executable item(s) were removed; instruction files are kept in place as untrusted data; annotated copies at /tmp/scrub-quarantine/" >> "$GITHUB_ENV"
 
           # ---- PR extras: metadata + changed files + linked issues + xrefs
           # (three-block discussion context + review memory come from the
@@ -771,7 +788,7 @@ jobs:
           pr_body=$(printf '%s' "$pr_json" | jq -r '.body // "(No description provided)"')
           # One-line summary only; the per-file list lives in the kit
           # (git-native numstat; the files API's per-file counts go null
-          # on huge PRs - see pr-review.yml for the live catch).
+          # on huge PRs, see generate-review-kit.sh).
           files_tsv=$(gh api "repos/${TARGET_REPO}/pulls/${THREAD_NUMBER}/files?per_page=100" --paginate --jq '.[] | [.status, .filename] | @tsv' 2>/dev/null || true)
           changed_files_count=$(gh api "/repos/${TARGET_REPO}/pulls/${THREAD_NUMBER}" --jq '.changed_files // 0' 2>/dev/null || printf '%s\n' "$files_tsv" | awk 'NF' | wc -l | tr -d ' ')
           changed_files_summary=$(printf '%s\n' "$files_tsv" | awk -F'\t' 'NF==2 {
@@ -787,8 +804,8 @@ jobs:
           LIM_BC=$(printf '%s' "$CLJ2" | jq -r '."body-chars" // 4000')
           pr_body_clipped=$(printf '%s' "$pr_body" | jq -rn --arg b "$pr_body" --argjson bc "$LIM_BC" '$b | if length > $bc then .[0:$bc] + "\n[body truncated]" else . end')
 
-          # Linked issues + cross-references (parity with home bot-reply PR
-          # mode): closing refs via GraphQL (REST pulls payload has none),
+          # Linked issues + cross-references (parity with the home lane's PR
+          # turns): closing refs via GraphQL (REST pulls payload has none),
           # each linked issue body capped at 4KB; timeline cross-refs.
           linked_issues="No issues are formally linked for closure by this PR."
           if closing=$(gh pr view "$THREAD_NUMBER" --repo "$TARGET_REPO" --json closingIssuesReferences --jq '.closingIssuesReferences[]?.number' 2>/dev/null) && [ -n "$closing" ]; then
@@ -849,7 +866,11 @@ jobs:
           }
           n_removed=$(grep -c '^scrub: removed' /tmp/scrub-removals.txt 2>/dev/null || true)
           n_removed=${n_removed:-0}
-          echo "SCRUB_REMOVALS_SUMMARY=${n_removed} auto-load item(s) were removed (all of them: abroad nothing is auto-load-trusted); copies at /tmp/scrub-quarantine/" >> "$GITHUB_ENV"
+          echo "SCRUB_REMOVALS_SUMMARY=${n_removed} config/executable item(s) were removed; instruction files are kept in place as untrusted data; annotated copies at /tmp/scrub-quarantine/" >> "$GITHUB_ENV"
+
+      - name: Build the guest scrub report
+        if: steps.validate.outputs.should_proceed == 'true'
+        run: bash /tmp/scrub-report.sh --facts /tmp/scrub-facts.tsv --report /tmp/scrub-report.md
 
       # ======================================================================
       # KIT + INSTRUCTION SETS (all from /tmp; the workspace may already be
@@ -1060,35 +1081,20 @@ jobs:
         if: always() && steps.validate.outputs.should_proceed == 'true' && vars.OPENSHARE_PASSIVE != 'false'
         run: |
           # The share filter writes the encrypted link + context into
-          # RUNNER_TEMP (share-link.enc / .ctx); surface them in the step
-          # summary the way home bot-reply does.
-          if [ -f "$RUNNER_TEMP/share-link.enc" ]; then
-            {
-              echo "### Share link (encrypted)"
-              echo '```'
-              cat "$RUNNER_TEMP/share-link.enc"
-              echo '```'
-              if [ -f "$RUNNER_TEMP/share-link.ctx" ]; then
-                echo "Context: $(cat "$RUNNER_TEMP/share-link.ctx")"
-              fi
-            } >> "$GITHUB_STEP_SUMMARY"
-            if [ -s "$RUNNER_TEMP/session-meta.txt" ]; then
-              cat "$RUNNER_TEMP/session-meta.txt" >> "$GITHUB_STEP_SUMMARY"
-            fi
-          fi
-          if [ ! -s "$RUNNER_TEMP/session-meta.txt" ]; then
-            {
-              echo "### Session export failed"
-              echo
-              echo "No encrypted session artifact was produced this run. The passive export step did not finish; its log carries the error."
-              if [ -s "$RUNNER_TEMP/session-export-error.txt" ]; then
-                echo
-                echo '```'
-                head -c 2000 "$RUNNER_TEMP/session-export-error.txt"
-                echo '```'
-              fi
-            } >> "$GITHUB_STEP_SUMMARY"
-          fi
+          # RUNNER_TEMP (share-link.enc / .ctx); the renderer reads the
+          # exporter's facts and prints one canonical summary.
+          TMP_DIR="${RUNNER_TEMP:-/tmp}"
+          label="${TARGET_REPO}"
+          [ -n "${THREAD_NUMBER:-}" ] && label="${label}#${THREAD_NUMBER}"
+          trigger="${TRIGGER_KIND:-mention} by @${RESOLVED_COMMENT_AUTHOR:-unknown}"
+          [ -n "${RESOLVED_COMMENT_ID:-}" ] && trigger="$trigger · comment $RESOLVED_COMMENT_ID"
+          status="${{ job.status }}"
+          [ "${{ steps.export.outcome }}" = "success" ] || status=failed
+          args=(--json "$TMP_DIR/summary.json" --title "Guest reply · $label"
+                --status "$status" --thread "$label" --trigger "$trigger"
+                --meta "$TMP_DIR/share-link.enc"
+                --error "$TMP_DIR/session-export-error.txt")
+          bash /tmp/run-summary.sh "${args[@]}" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Lifecycle reaction (session success)
         if: success() && steps.validate.outputs.should_proceed == 'true'
@@ -1124,6 +1130,30 @@ jobs:
             bash /tmp/react.sh failure comment "$COMMENT_ID"
           else
             bash /tmp/react.sh failure issue "$THREAD_NUMBER"
+          fi
+
+      - name: Lifecycle reaction (session cancelled)
+        # The job timeout ends the run without a verdict: the eyes go back
+        # and nothing replaces them.
+        if: cancelled() && steps.validate.outputs.should_proceed == 'true'
+        continue-on-error: true
+        env:
+          # Setup may not have finished: fall back to the token that posted
+          # the fast eyes, then to the workflow token.
+          GH_TOKEN: ${{ steps.setup.outputs.token || secrets.ACCOUNT_GH_TOKEN || github.token }}
+          TARGET_REPO: ${{ env.TARGET_REPO }}
+          COMMENT_ID: ${{ env.RESOLVED_COMMENT_ID }}
+        run: |
+          # The staged copy only: the workspace is the foreign checkout.
+          [ -f /tmp/react.sh ] || { echo "::notice::The staged reaction script is absent; nothing to take back."; exit 0; }
+          if [ "${THREAD_TYPE:-}" = "review-comment" ]; then
+            bash /tmp/react.sh abort review-comment "$COMMENT_ID"
+          elif [ -n "${THREAD_TYPE:-}" ]; then
+            bash /tmp/react.sh abort discussion "${REACTION_SUBJECT_NODE}"
+          elif [ -n "$COMMENT_ID" ]; then
+            bash /tmp/react.sh abort comment "$COMMENT_ID"
+          else
+            bash /tmp/react.sh abort issue "$THREAD_NUMBER"
           fi
 
       # Restore the local action so the composite post phase can resolve its
